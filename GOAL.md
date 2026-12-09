@@ -1,0 +1,103 @@
+# Atlas Support Copilot — Project Goal & Milestone Tracker
+
+> **Governance Rule:** Follow Tier order (`Tier 1 -> Tier 2 -> Tier 3`), integrating **only selected Bonus features** into the tier/milestone they affect. Progress is tracked by flexible step-by-step **Milestones (`M1`–`M8`)** at our own pace (1 or multiple milestones per session). Tests are written blindly from specs and real-world scenarios (`tests/`), and implementation code is fixed to pass them. Every code change must pass `ruff check .`, `ruff format --check .`, `mypy .`, and `pytest`. Flow diagrams in `docs/design.md` are recorded only after real code execution.
+
+- **Current Phase:** Documentation & Governance Baseline -> Ready for Milestone `M2` (Synthetic Starter Bundle)
+- **Active Milestone:** `M1` (Architecture, ADRs & Governance Setup — In Review)
+- **Budget Tracker:** `$0.00 / $25.00 USD` (Target cap: `< $25.00 USD`; actual spend updated after real API runs)
+- **Tenants (Starter Bundle):** `acme`, `globex`, `initech`, `soylent`
+
+---
+
+## Step-by-Step Milestones (`M1`–`M8`)
+
+| Milestone | Scope | Component Area | Status | Done When |
+|---|---|---|---|---|
+| `M1` | Architecture, ADRs, Business Rules, Security Model & Governance Setup | `docs/`, `SECURITY.md`, `GOAL.md` | `[/]` | `docs/adr/001`–`008`, `docs/BUSINESS_RULES.md`, `docs/design.md`, `docs/flows.md`, `SECURITY.md`, and `GOAL.md` reviewed and confirmed |
+| `M2` | Synthetic Starter Bundle & Repo Skeleton (`kb/`, `mock_api/`, `tickets.json`, `orders.json`, `questions.csv`, `pyproject.toml`, `Makefile`, `docker-compose.yml`) | `kb/`, `mock_api/`, `tests/` | `[ ]` | ~60 MD/PDF docs across 4 tenants with traps, `mock_api` with fault injection, `questions.csv`, and starter/API contract tests pass with `ruff` + `mypy` clean |
+| `M3` | Tier 1A — Postgres+pgvector Schema, Ingestion & Hybrid Retrieval (`C2`, `C3`, `C4`) | `ingest/`, `retrieval/`, `tests/` | `[ ]` | Spec tests for MD/PDF chunking, hybrid RRF + rerank, and cross-tenant isolation (proven to fail if filter removed) pass; real ingest flow verified & documented |
+| `M4` | Tier 1B — FastAPI Service, Grounded Citations, Session Memory, SSE & Small Web UI (Tier 1 Bonus) (`C1`, `C5`, `C6`, `C7`) | `app/`, `app/static/`, `tests/` | `[ ]` | Spec tests for API endpoints, citations/no-answer, multi-turn memory summarization (`20` msg / `5000` tok), SSE streaming, and Small Web UI pass; Tier 1 flows verified in `docs/flows.md` |
+| `M5` | Tier 2A — MCP Server, Bounded Agent Loop, Planning & Arg Validation (`A1`, `A2`, `A3`, `A7`) | `mcp_server/`, `agent/`, `tests/` | `[ ]` | Spec tests for MCP discovery/calls, step/token/time caps, logged plan, and malformed-arg rejection pass |
+| `M6` | Tier 2B — Human Approval Pause/Resume, Reflection & Tool Resilience (`A4`, `A5`, `A6`) | `agent/`, `app/`, `mcp_server/`, `tests/` | `[ ]` | Spec tests for pause/resume (`answer` + review notice + idempotency), reflection before/after, and `mock_api` fault-handling pass; Tier 2 flows verified & documented |
+| `M7` | Tier 3A — LLM Gateway (incl. Selected Bonuses: Second Provider Adapter & Per-Tenant Budgets), Guardrails, Prompt Injection & Observability (`P2`, `P3`, `P4`, `P5`, `P6`) | `gateway/`, `guardrails/`, `app/`, `tests/` | `[ ]` | Spec tests for guardrails, KB/tool injection, circuit breaker/Ollama fallback, per-tenant rate limit & budgets, and trace/cost logging pass; Tier 3 flows verified & documented |
+| `M8` | Tier 3B — Evaluation Harness, Docker Clean-Clone, CI, Cloud Plan & Final Verification (`P1`, `P7`, `P8`) | `eval/`, `docker/`, `.github/`, `docs/` | `[ ]` | `make eval` (`>= 40` cases, calibrated judge, 3 trials, 95% CIs, V1 vs V2) writes `eval/REPORT.md`; `docker compose up` & CI green; Cloud Plan (`P8`) & all real flows verified |
+
+---
+
+## Tier 1: Core RAG Service (`C1`–`C7`)
+
+| ID | Requirement | Component | Status | Verification Evidence |
+|---|---|---|---|---|
+| `C1` | FastAPI service (`POST /chat`, `POST /ingest`, `GET /healthz`, `GET /readyz`) with Pydantic v2 schemas | `app/` | `[ ]` | Pending spec tests & OpenAPI/API suite |
+| `C2` | Ingest KB (`kb/` MD + messy PDFs) using LlamaIndex parsing + auto-metadata (`tenant`, `source`, `section`, `version`, `status`), chunk, Gemini embed, store in Postgres+pgvector | `ingest/` | `[ ]` | Pending ingest run, spec tests & [ADR-001](docs/adr/001-parsing-chunking-and-kb-versioning.md) |
+| `C3` | Hybrid search (pgvector cosine + Postgres `tsvector` FTS via RRF) + local cross-encoder reranker (`RerankerProtocol`) | `retrieval/` | `[ ]` | Pending labeled retrieval test & [ADR-002](docs/adr/002-vector-store-hybrid-search-and-reranking.md) |
+| `C4` | Strict tenant isolation (API auth/header, mandatory SQL `tenant_id` filter + optional RLS, `mock_api` enforcement) | `retrieval/`, `app/`, `mock_api/` | `[ ]` | Pending cross-tenant test proven to fail if filter removed & [ADR-004](docs/adr/004-strict-tenant-isolation-enforcement.md) |
+| `C5` | Grounded answers with source citations; explicit abstention when context does not support an answer | `app/`, `retrieval/` | `[ ]` | Pending citation + no-answer test cases |
+| `C6` | Per-session conversation memory bounded at `20` messages or `5,000` tokens; truncates first half (`~2,500` tokens) and summarizes via `gateway/` | `app/`, `gateway/`, Postgres | `[ ]` | Pending multi-turn compaction & summary test |
+| `C7` | Streaming responses over Server-Sent Events (`text/event-stream`) | `app/` | `[ ]` | Pending SSE client script & spec test |
+
+---
+
+## Tier 2: Agentic Behaviour (`A1`–`A7`)
+
+| ID | Requirement | Component | Status | Verification Evidence |
+|---|---|---|---|---|
+| `A1` | MCP server (`mcp_server/`) exposing `get_ticket`, `get_order_status`, `draft_refund` backed by `mock_api` | `mcp_server/` | `[ ]` | Pending MCP discovery & tool call test |
+| `A2` | Plain Python async agent loop choosing KB vs tools with hard caps on steps, tokens, and wall-clock time | `agent/` | `[ ]` | Pending capped run trace & [ADR-003](docs/adr/003-plain-python-agent-state-machine.md) |
+| `A3` | Inspectable multi-step planner (`ExecutionPlan` logged before execution) | `agent/` | `[ ]` | Pending logged plan & execution test |
+| `A4` | Human approval before state-changing tool calls (`draft_refund`); pause returns helpful answer + human-review notice; atomic resume returns decision + description to session + idempotency | `agent/`, `app/` | `[ ]` | Pending pause/resume test & [ADR-005](docs/adr/005-human-approval-pause-resume-and-idempotency.md) |
+| `A5` | Reflection/verifier step checking draft against retrieved evidence with bounded revisions | `agent/` | `[ ]` | Pending before-and-after reflection trace |
+| `A6` | Graceful tool failure handling: timeouts, retries with backoff, clear fallback message | `agent/`, `mcp_server/` | `[ ]` | Pending failing-tool test via `mock_api` fault injection |
+| `A7` | Structured Pydantic v2 outputs for tool arguments validated before execution | `agent/`, `mcp_server/` | `[ ]` | Pending malformed-argument rejection test |
+
+---
+
+## Tier 3: Production Readiness (`P1`–`P8`)
+
+| ID | Requirement | Component | Status | Verification Evidence |
+|---|---|---|---|---|
+| `P1` | Evaluation harness (`>= 40` tagged cases, 5 code graders + 1 calibrated LLM judge, 3 trials, 95% CIs, v1 vs v2 comparison) | `eval/` | `[ ]` | Pending `make eval` & [eval/REPORT.md](eval/REPORT.md) + [ADR-006](docs/adr/006-evaluation-and-judge-calibration.md) |
+| `P2` | Guardrails: input checks, output checks (PII, policy), non-over-eager refusal behavior | `guardrails/` | `[ ]` | Pending blocked/allowed prompt test table |
+| `P3` | Security: prompt injection defense (retrieved docs & tool output), least-privilege tools, secrets handling, threat model | `guardrails/`, `retrieval/`, `SECURITY.md` | `[ ]` | Pending injection tests & [SECURITY.md](SECURITY.md) |
+| `P4` | Observability: structured JSON logs + traces (`request_id`, `tenant_id`, `model`, `tokens`, `latency_ms`, `cost_usd`) | `gateway/`, `app/` | `[ ]` | Pending exported trace sample |
+| `P5` | Reliability: timeouts, jittered retries, circuit breaker + local lightweight fallback model (`Ollama`), per-tenant rate limit | `gateway/`, `app/` | `[ ]` | Pending fault-injection & rate-limit tests |
+| `P6` | Cost control: caching/batching, per-request & daily budgets, 100k req/month cost estimate | `gateway/`, `docs/design.md` | `[/]` | Cost model drafted in [docs/design.md](docs/design.md); runtime budget tests pending |
+| `P7` | Deployment: Dockerfile, `docker-compose.yml` clean-clone stack, health checks, green CI (tests + evals on PR) | `Dockerfile`, `docker-compose.yml`, `.github/` | `[ ]` | Pending `docker compose up` & CI run |
+| `P8` | One-page cloud deployment plan in `docs/design.md` | `docs/design.md` | `[/]` | Deferred until after Tier 1–3 completion (placeholder in `docs/design.md`) |
+
+---
+
+## Selected Bonus Features (Implemented Alongside Affected Tiers)
+
+*(Only explicitly selected bonus features are built, integrated directly into the tier/milestone they affect. Unselected bonus options remain out of scope unless explicitly confirmed.)*
+
+| Bonus Feature | Affected Tier / Milestone | Status | Notes |
+|---|---|---|---|
+| **Small Web UI (`GET /`)** | Tier 1 (`M4`) | `[ ]` | Lightweight vanilla HTML/JS UI served by FastAPI for tenant chat, SSE, citations & HITL approval ([ADR-008](docs/adr/008-small-web-ui.md)) |
+| **Second Model Provider Behind an Adapter (`Ollama` local chat fallback)** | Tier 3 (`P5` / `M7`) | `[ ]` | Integrated into `gateway/` via `ModelAdapter` protocol ([ADR-007](docs/adr/007-llm-gateway-models-and-guardrails.md)) |
+| **LLM Gateway with Per-Tenant Budgets** | Tier 3 (`P6` / `M7`) | `[ ]` | Extends `gateway/` per-request/daily caps to per-tenant spend enforcement |
+| *Other Optional Bonuses (Billing/Technical Multi-Agent Routing, Red-Team Report, Live Cloud Deploy)* | `TBD` | *Not Selected* | Excluded unless explicitly confirmed for inclusion in an affected tier |
+
+---
+
+## Core Deliverables
+
+| Item | Location | Status | Notes |
+|---|---|---|---|
+| Starter Bundle (`kb/`, `tickets.json`, `orders.json`, `mock_api/`, `questions.csv`) | `kb/`, `mock_api/`, `questions.csv` | `[ ]` | Contracts in [docs/design.md](docs/design.md); verified by `tests/` |
+| Architecture, Detailed Design & Flows | [docs/design.md](docs/design.md), [docs/flows.md](docs/flows.md) | `[/]` | Detailed design drafted; Mermaid flows recorded in `docs/flows.md` only after real code execution |
+| ADRs (`001`–`008`) | [docs/adr/](docs/adr/) | `[/]` | Drafted; awaiting review |
+| Business Rules | [docs/BUSINESS_RULES.md](docs/BUSINESS_RULES.md) | `[/]` | Drafted; awaiting review |
+| Security Threat Model | [SECURITY.md](SECURITY.md) | `[/]` | Baseline drafted; test evidence pending implementation |
+| Evaluation Report | [eval/REPORT.md](eval/REPORT.md) | `[/]` | Template ready; numbers populated only after real `make eval` |
+| AI Usage Log & Project README | [AI_USAGE.md](AI_USAGE.md), [README.md](README.md) | `[/]` | Initial versions drafted; updated with verified commands/spend |
+
+---
+
+## Open Decisions & Active Risks
+- **Pending Review:** Confirm `docs/design.md`, `docs/flows.md`, `docs/adr/001`–`008`, `docs/BUSINESS_RULES.md`, `SECURITY.md`, `GOAL.md`, and selected Bonus items above.
+- **Deferred Item:** Cloud provider selection and 1-page Cloud Plan (`P8`) to be finalized after Tier 1–3 completion.
+- **Active Risks:**
+  1. Messy PDF parsing fidelity (`LlamaIndex` readers + `PyMuPDFReader` must preserve tables/headers and avoid merging columns).
+  2. Model API budget (`< $25`) during repeated `make eval` runs (`>= 40` cases × 3 trials × 2 versions); mitigated via `gemini-flash-lite-3.5` default + embedding batching/caching.
+  3. Local Ollama fallback latency/availability in CI vs Docker Compose (CI tests the fallback adapter cleanly via local/mocked endpoint without requiring GPU).

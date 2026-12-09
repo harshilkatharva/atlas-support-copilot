@@ -1,0 +1,72 @@
+# Atlas Support Copilot — Business Rules & Operational Invariants
+
+This document defines the domain rules and non-negotiable system invariants for **Atlas**. Any change to these invariants requires explicit user confirmation and an update to both this document and the corresponding ADR.
+
+---
+
+## 1. Multi-Tenant Isolation Rules (`C4`, `P3`)
+1. **Registered Tenants (Starter Bundle):** `acme`, `globex`, `initech`, `soylent` (canonical lowercase tenant slugs; production design supports ~40 business tenants).
+2. **Mandatory Tenant Context:** Every `/chat`, `/ingest`, `/approvals/{id}/decision`, retrieval query, session read/write, and MCP tool call MUST carry a validated `tenant_id`.
+3. **Zero Cross-Tenant Data Access:**
+   - Vector + FTS queries MUST filter by `tenant_id` inside SQL before ranking (`WHERE tenant_id = :tenant_id`), reinforced by optional Postgres Row-Level Security (`RLS`).
+   - Session memory, approval checkpoints, and `mock_api` lookups (`/tickets/{id}`, `/orders/{id}`, `/refunds/draft`) MUST reject cross-tenant resource IDs with `404 Not Found` or `403 Forbidden` (never returning another tenant's payload).
+   - No runtime repository method may expose an unfiltered cross-tenant search path.
+
+---
+
+## 2. Knowledge Base & Policy Versioning Rules (`C2`, `C5`)
+1. **Version Precedence (`active` over `superseded`):**
+   - Each KB document carries metadata: `tenant`, `doc_id`, `title`, `doc_type`, `version`, `effective_date`, `status` (`active` | `superseded`), and optional `supersedes`.
+   - When multiple versions of a policy exist for the same tenant (e.g., `v1.0` superseded by `v2.0`), retrieval and reflection MUST prioritize `status = 'active'` and the newest `effective_date`.
+   - Superseded policies MUST NEVER be cited as current policy unless the user explicitly asks for historical comparison (and even then must be clearly labeled as superseded).
+2. **Evidence Grounding & Abstention (`C5`):**
+   - Policy, SLA, and runbook answers MUST cite specific retrieved sources (`doc_id`, `section`, `version`).
+   - If retrieved context (after hybrid search + reranking) does not support the answer, Atlas MUST explicitly state that the knowledge base does not contain sufficient information instead of guessing or extrapolating.
+
+---
+
+## 3. Per-Tenant Support & Refund Domain Invariants
+*(Exact numeric thresholds live in each tenant's authoritative `kb/<tenant>/refund_policy*.md|pdf` and `sla_terms*.md|pdf`; Atlas must read them from retrieved KB evidence rather than hardcoding tenant policy numbers in Python.)*
+
+1. **Multi-Step Eligibility Checks (`A3`):**
+   - Before drafting a refund, Atlas MUST:
+     1. Look up the order (`get_order_status`) and/or ticket (`get_ticket`) for the authenticated tenant.
+     2. Retrieve that tenant's **active** refund policy from the KB.
+     3. Verify eligibility criteria (purchase window, usage/compute-hour caps, plan exclusions, order payment status) against tool output + active policy.
+2. **Ineligible Orders:** If an order does not satisfy the tenant's active refund policy, Atlas MUST explain why (citing the policy section and order data) and MUST NOT invoke `draft_refund`.
+
+---
+
+## 4. Human-in-the-Loop Approval & Idempotency (`A4`, `A7`)
+1. **Mandatory Gate for State-Changing Tools:**
+   - Read-only tools (`get_ticket`, `get_order_status`) execute autonomously within agent loop caps.
+   - Any state-changing tool (`draft_refund`) MUST pause execution before calling `mock_api` and persist an `approval_requests` checkpoint in Postgres.
+2. **Pause Response Contract (User-Requested Invariant):**
+   - When paused for approval, `/chat` (and SSE) MUST return:
+     - A clear user-facing `answer` summarizing verified order/ticket details and policy eligibility findings with citations, **AND**
+     - Explicit human-review status (`status: "awaiting_approval"`, `pending_action.approval_id`, `review_status: "pending_human_review"`) informing the user that the refund request is paused under human review prior to submission.
+3. **Single-Execution Idempotency & Decision Feedback to Session:**
+   - Resuming via `POST /approvals/{approval_id}/decision` MUST atomically transition `pending -> approved | rejected` (`WHERE status = 'pending'`) so duplicate approvals cannot draft duplicate refunds.
+   - `draft_refund` MUST send an `idempotency_key` tied to `approval_id` to `mock_api`.
+   - On **both `approve` and `reject`**, the human decision (`approved` | `rejected`), `reviewer_id`, and reviewer `description` (`comment`) MUST be returned back to the originating `session_id` (persisted as a session message in Postgres `messages` and included in the `/approvals/{approval_id}/decision` response payload).
+4. **Validated Arguments (`A7`):**
+   - All tool arguments MUST pass strict Pydantic v2 validation (positive `amount_usd`, valid tenant-scoped `order_id`, non-empty `reason`) before approval checkpoint creation or execution.
+
+---
+
+## 5. Bounded Execution, Guardrails, Rate Limits & Budget Caps (`A2`, `A5`, `P2`, `P5`, `P6`)
+1. **Agent Loop Hard Caps (`A2`, `A5`):**
+   - `MAX_AGENT_STEPS` (default `6`)
+   - `MAX_TOKENS_PER_REQUEST` (config-driven, e.g., `12000`)
+   - `MAX_WALL_CLOCK_SECONDS` (config-driven, e.g., `30s`)
+   - `MAX_REFLECTION_REVISIONS` (config-driven, e.g., `2`)
+2. **Session Memory Bounds (`C6`):**
+   - Per `(tenant_id, session_id)` active history is bounded by **`20` messages OR `5,000` tokens** (whichever limit is hit first).
+   - When either limit is reached, the oldest messages covering the **first half of the token window (`~2,500` tokens)** (or oldest half of messages if triggered by the `20`-message count cap before `2,500` tokens) are truncated from active history and summarized via `gateway/` (`ModelGateway`) into a persistent `session_summary`.
+3. **Prompt Injection & Guardrails (`P2`, `P3`):**
+   - Retrieved KB chunks and tool outputs are strictly untrusted data wrapped in isolation delimiters; instructions embedded inside documents or tickets MUST NEVER trigger tool calls or override system policy.
+   - Output guardrail scans for unauthorized PII/secrets leakage while avoiding over-eager refusal of legitimate support queries.
+4. **Reliability & Cost Controls (`P5`, `P6`):**
+   - Per-tenant rate limit enforced at the FastAPI layer (config-driven RPM/burst).
+   - `gateway/` enforces per-request USD budget, daily project spend cap (total project dev/eval spend `< $25.00 USD`), circuit breaker, jittered retries, and automatic fallback from primary Gemini (`CHAT_MODEL` via `.env`) to the lightweight local Ollama model (`FALLBACK_MODEL` via `.env`) for generation.
+   - Embeddings use the configured Gemini embedding model only (no local embedding fallback, preventing vector-space mismatch).

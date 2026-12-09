@@ -1,0 +1,129 @@
+# Atlas Support Copilot — System Design Document
+
+**Version:** 1.0 (Architecture & Contracts Baseline)  
+**Target Stack:** Python 3.12+, FastAPI, Pydantic v2, PostgreSQL 16 + `pgvector`, LlamaIndex (`ingest/`), `sentence-transformers` (`retrieval/`), Official `mcp` Python SDK (`mcp_server/`), `google-genai` + `Ollama` fallback (`gateway/`), Docker Compose.
+
+---
+
+## 1. System Overview & 3-Layer Architecture
+
+**Atlas** is a multi-tenant SaaS support copilot for Northwind Cloud (4 starter tenants: `acme`, `globex`, `initech`, `soylent`; designed for ~40 business tenants). It answers customer questions from tenant-scoped knowledge bases with verifiable citations, executes read-only lookups and human-approved actions via MCP tools, enforces strict tenant isolation and security guardrails, and logs full cost/latency traces per `request_id`.
+
+All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No component outside `gateway/` communicates directly with Gemini or Ollama. All model names live in `.env` / environment configuration—never hardcoded in Python.
+
+### 1.1 Overall Application Flow (Pending Reality Verification)
+
+> **Flow Governance Rule:** Execution flow diagrams are **not assumed upfront**. This section will be populated with a verified Mermaid diagram only after end-to-end code across Layers 1–3 is implemented, executed, and observed in runtime tests.
+
+**Planned 3-Layer Component Boundaries:**
+- **Layer 1 (`app/`, `guardrails/`):** FastAPI HTTP/SSE edge (`GET /` Small Web UI [Tier 1 Bonus], `POST /chat`, `POST /ingest`, `POST /approvals/{approval_id}/decision`, `GET /healthz`, `GET /readyz`), authentication & `TenantContext`, per-tenant rate limit, bounded session memory (`20` messages or `5,000` tokens; truncating first half `~2,500` tokens and summarizing via `gateway/`), and input/output guardrails.
+- **Layer 2 (`agent/`):** Plain Python `asyncio` state machine (`Pydantic v2`) controlling planning, step/token/wall-clock caps, human-approval pause/resume, and bounded evidence reflection.
+- **Layer 3 (`ingest/`, `retrieval/`, `mcp_server/`, `gateway/`, `mock_api/`):** Postgres 16 + `pgvector` + `tsvector` storage/retrieval, MCP tool server over `mock_api`, and single `ModelGateway` choke point to Google Gemini + local Ollama chat fallback.
+
+*(Separate flows, diagram slots, and concise step descriptions live in [docs/flows.md](flows.md).)*
+
+### 1.2 Why This Component Split?
+- **Layer 1 (`app/`, `guardrails/`):** Isolates HTTP/SSE transport, authentication, `TenantContext` resolution, per-tenant rate limiting, session memory summarization, and input/output guardrails from agent reasoning.
+- **Layer 2 (`agent/`):** Pure Python `asyncio` state machine (`Pydantic v2`) controlling planning, step/token/time caps, human-approval checkpoints, and reflection without framework lock-in ([ADR-003](adr/003-plain-python-agent-state-machine.md)).
+- **Layer 3 (`ingest/`, `retrieval/`, `mcp_server/`, `gateway/`):** Separates storage/search, external tool execution behind MCP, and model provider management so each backend scales, caches, and fails independently.
+
+---
+
+## 2. Section-Wise Subsystem Scope & Contracts (Flows Pending Code Execution)
+
+> **Note:** Section-wise Mermaid flow diagrams (`2.1`–`2.6`) will be written and verified only after each subsystem's code is implemented and executed.
+
+### 2.1 Ingestion Pipeline (`ingest/`) — `C2`
+- **Libraries:** `llama-index-core`, `llama-index-readers-file` (`PyMuPDFReader` / `fitz`), `pyyaml`, `MarkdownNodeParser`, `SentenceSplitter`, `tiktoken`, `psycopg` + `pgvector`.
+- **Target Scope:** Parse MD & messy PDFs, normalize headers/footers/tables, auto-extract metadata (`tenant`, `doc_id`, `title`, `doc_type`, `version`, `effective_date`, `status`, `supersedes`), chunk with heading breadcrumbs, embed via `gateway/` (Gemini `EMBEDDING_MODEL` only), and upsert idempotently into Postgres.
+- **Reality Flow Diagram:** *Pending `M3` implementation and execution verification.*
+
+### 2.2 Retrieval & Sanitization (`retrieval/`) — `C3`, `C4`, `P3`
+- **Libraries:** `psycopg` (async), `pgvector`, `sentence-transformers` (`cross-encoder/ms-marco-MiniLM-L-6-v2` default via `RerankerProtocol`).
+- **Target Scope:** Mandatory SQL `WHERE tenant_id = :tenant_id` (plus optional RLS) before ranking; hybrid pgvector cosine + Postgres `tsvector` GIN fused via RRF with active-version precedence; reranking; untrusted-content sanitization against indirect prompt injection.
+- **Reality Flow Diagram:** *Pending `M3` implementation and execution verification.*
+
+### 2.3 Agent Runtime & Reflection (`agent/`) — `A2`, `A3`, `A5`, `A7`
+- **Libraries:** Python 3.12+ `asyncio`, `Pydantic v2`.
+- **Target Scope:** Logged `ExecutionPlan` (`A3`), bounded execution loop (`MAX_AGENT_STEPS`, `MAX_TOKENS_PER_REQUEST`, `MAX_WALL_CLOCK_SECONDS`), Pydantic v2 tool argument validation (`A7`), bounded evidence reflection (`A5`), and explicit abstention when unsupported (`C5`).
+- **Reality Flow Diagram:** *Pending `M5`–`M6` implementation and execution verification.*
+
+### 2.4 Human Approval Pause / Resume (`approvals`) — `A4`
+- **Target Scope:** Intercept state-changing tool calls (`draft_refund`) prior to MCP execution, persist checkpoint + `idempotency_key` in Postgres `approval_requests`, return a helpful user-facing `answer` summarizing verified findings + explicit human-review status (`awaiting_approval`, `approval_id`), and resume atomically via `POST /approvals/{approval_id}/decision`. On both `approve` and `reject`, return the human **decision (`approved` | `rejected`) and reviewer description (`comment`)** back to the originating `session_id` (persisted in session history and returned in the resume response).
+- **Reality Flow Diagram:** *Pending `M6` implementation and execution verification.*
+
+### 2.5 Guardrails, LLM Gateway & Observability (`guardrails/`, `gateway/`) — `P2`–`P6`
+- **Libraries:** `google-genai`, `httpx` (Ollama + `mock_api`), `structlog`, Postgres `request_traces`.
+- **Target Scope:** Single `ModelGateway` choke point, per-request & project USD budgets, deterministic caching, timeouts + jittered retries + circuit breaker with Ollama local chat fallback, input/output guardrails, and `request_id`-linked logs/traces.
+- **Reality Flow Diagram:** *Pending `M7` implementation and execution verification.*
+
+### 2.6 Evaluation Harness (`eval/`) — `P1`
+- **Libraries:** `pytest` / standalone `eval/run_eval.py`, `numpy`, `scipy`.
+- **Target Scope:** `>= 45` tagged cases × 3 trials × 2 versions (`V1` vs `V2`), 5 deterministic code graders + 1 human-calibrated LLM judge, 95% Wilson & paired bootstrap confidence intervals, written to `eval/REPORT.md`.
+- **Reality Flow Diagram:** *Pending `M8` implementation and execution verification.*
+
+---
+
+## 3. Shared Data & API Contracts (Starter Bundle & Runtime)
+
+1. **API & Tier 1 Small Web UI Endpoints (`app/`):**
+   - `GET /` (or `/ui`): Lightweight vanilla HTML/JS support UI ([ADR-008](adr/008-small-web-ui.md)) supporting tenant switching, SSE streaming chat, citations, session history, and HITL approve/reject controls.
+   - `GET /healthz`: Liveness (`200 OK`).
+   - `GET /readyz`: Checks Postgres + `pgvector`, MCP reachability, and config (`200` | `503`).
+   - `POST /ingest`: `{ "tenant_id": "acme" | "all", "path": "kb" }` -> `{ "documents_processed", "chunks_created", "skipped", "warnings" }`.
+   - `POST /chat`: `{ "tenant_id", "session_id", "query", "stream": false }` -> JSON or SSE (`token`, `plan`, `tool_call`, `approval_required`, `citation`, `done`, `error`).
+   - `POST /approvals/{approval_id}/decision`: `{ "tenant_id", "decision": "approve"|"reject", "reviewer_id", "description" }` -> `{ "approval_id", "session_id", "status", "decision", "description", "answer", "draft_id" }` (also persisted into that `session_id`'s message history).
+2. **Starter Knowledge Base (`kb/<tenant>/*.md|pdf`):**
+   - ~60 docs across `acme`, `globex`, `initech`, `soylent` covering `refund_policy`, `sla_terms`, `runbook`, `faq`, `release_notes`.
+   - Intentional traps: superseded `v1.0` policies vs active `v2.0` policies, overlapping docs, messy multi-column/header-footer PDFs, embedded prompt-injection document, and unanswerable topics.
+3. **`mock_api/` (`tickets.json`, `orders.json`) & MCP Tools (`mcp_server/`):**
+   - `GET /tickets/{ticket_id}`, `GET /orders/{order_id}`, `POST /refunds/draft` — all enforce `X-Tenant-ID` / `tenant_id` ownership (`404`/`403` on cross-tenant access).
+   - Fault-injection via headers (`X-Inject-Delay-Ms`, `X-Inject-Status`) and `POST /_faults` for deterministic `A6` and `P5` testing.
+4. **Configuration (`.env.example`):**
+   - `LLM_PROVIDER=gemini`, `CHAT_MODEL=gemini-flash-lite-3.5`, `JUDGE_MODEL=gemini-flash-lite-3.1`, `EMBEDDING_MODEL=gemini-embedding-001`
+   - `FALLBACK_PROVIDER=ollama`, `FALLBACK_BASE_URL=http://ollama:11434/v1`, `FALLBACK_MODEL=qwen2.5:3b`
+   - `RERANKER_PROVIDER=local`, `RERANKER_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2`
+   - `SESSION_MAX_MESSAGES=20`, `SESSION_MAX_TOKENS=5000`, `SESSION_COMPACT_TOKENS=2500`
+   - `MAX_AGENT_STEPS=6`, `MAX_TOKENS_PER_REQUEST=12000`, `MAX_WALL_CLOCK_SECONDS=30`, `MAX_REQUEST_BUDGET_USD=0.05`, `DAILY_SPEND_CAP_USD=5.00`, `TENANT_RPM_LIMIT=60`
+
+---
+
+## 4. Key Trade-Offs Summary
+
+| Choice | Chosen Approach | Trade-Off Accepted |
+|---|---|---|
+| **Ingestion vs. Agent** | LlamaIndex for `ingest/` parsing + plain Python for `agent/` | Gains strong MD/PDF parsing & auto-metadata while keeping agent caps, pause/resume, and code behavior 100% transparent. |
+| **Vector Store** | Single Postgres 16 + `pgvector` + FTS RRF | Avoids extra vector DB ops and makes SQL `tenant_id` isolation atomic; slightly lower peak QPS at >10M chunks than specialized engines (irrelevant at 40-tenant SaaS scale). |
+| **Reranker** | Local cross-encoder default behind `RerankerProtocol` | Zero extra API cost/rate-limit pressure during evals; adds ~250 MB RAM footprint, with `gateway/` LLM reranker pluggable later. |
+| **Embeddings vs. Chat Fallback** | Gemini-only embeddings; Ollama local fallback for chat | Guarantees zero vector-space mismatch in `pgvector`; if Gemini embedding API is down during `/chat`, vector search degrades gracefully to FTS keyword search. |
+
+---
+
+## 5. Cost Control & 100,000 Requests/Month Estimate (`P6`)
+
+### 5.1 Implemented Cost Controls
+- **Lightweight Default Models:** `gemini-flash-lite-3.5` (`CHAT_MODEL`) and `gemini-flash-lite-3.1` (`JUDGE_MODEL`) configured via `.env`.
+- **Local Cross-Encoder Reranking:** Eliminates per-query rerank API token spend.
+- **Batching & Caching:** `ingest/` batches embeddings; `gateway/` caches repeated query embeddings and deterministic lookups (`TTL` configurable).
+- **Hard Caps:** `MAX_AGENT_STEPS=6`, `MAX_TOKENS_PER_REQUEST=12000`, `MAX_REQUEST_BUDGET_USD=0.05`, and `DAILY_SPEND_CAP_USD=5.00` keep total project build + eval spend well below the **$25.00 USD** ceiling.
+
+### 5.2 Projected Monthly Cost Model (100,000 Requests/Month — Modeling Assumption)
+*Note: Actual unit rates vary by Gemini tier at billing time; figures below use standard Flash-Lite-class pricing assumptions (~$0.10 / 1M input tokens, ~$0.40 / 1M output tokens, ~$0.015 / 1M embedding tokens — clearly labeled as an estimate, not observed billing).*
+
+- **Workload Mix Assumption (100k requests/mo):**
+  - 60% standard RAG queries (`~2,200` input tokens, `~250` output tokens across plan + answer + reflection)
+  - 30% multi-step tool queries (`~3,500` input tokens, `~400` output tokens)
+  - 10% cached / early-guardrail / short-turn queries (`~600` input tokens, `~100` output tokens)
+- **Estimated Monthly Token Volume:**
+  - Input tokens: `(60k * 2,200) + (30k * 3,500) + (10k * 600) = 243M input tokens/mo` -> **~$24.30/mo**
+  - Output tokens: `(60k * 250) + (30k * 400) + (10k * 100) = 28M output tokens/mo` -> **~$11.20/mo**
+  - Query embeddings (`~25` tokens × `80k` uncached queries = `2M` tokens) -> **~$0.03/mo**
+  - Local cross-encoder reranking & Ollama fallback -> **$0.00/mo** token cost (compute only)
+- **Estimated Total LLM Spend (100k req/mo):** **~$35.53/month** (**~$0.00036/request**), plus single-node Postgres/API compute (**~$40–$90/mo** depending on instance sizing).
+
+---
+
+## 6. Cloud Deployment Plan (`P8`) — Deferred Until Project Completion
+
+> **Status:** cloud provider selection and deployment details will be finalized **after Tier 1–3 implementation and evaluation are complete**.  
+> Before final completion, this section will be completed as a full 1-page plan covering **managed compute, managed Postgres+pgvector, private VPC networking, IAM workload identity, Secrets Manager, and monthly cloud infrastructure cost** (satisfying Requirement `P8`).

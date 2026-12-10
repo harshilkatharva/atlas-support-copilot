@@ -1,0 +1,81 @@
+"""Centralized configuration loaded from environment variables and `.env`."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings for the Atlas Support Copilot."""
+
+    # --- Model Gateway & Providers ---
+    llm_provider: str = "gemini"
+    chat_model: str = "gemini-flash-lite-3.5"
+    judge_model: str = "gemini-flash-lite-3.1"
+    embedding_model: str = "gemini-embedding-001"
+    embedding_dimensions: int = 768
+    gemini_api_key: str | None = None
+
+    fallback_provider: str = "ollama"
+    fallback_base_url: str = "http://ollama:11434/v1"
+    fallback_model: str = "qwen2.5:3b"
+
+    # --- Reranker & Retrieval ---
+    reranker_provider: str = "local"
+    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    reranker_batch_size: int = 16
+    retrieval_timeout_seconds: float = 10.0
+    enable_reranking: bool = True
+
+    # --- Ingestion ---
+    ingest_chunk_size: int = 450
+    ingest_chunk_overlap: int = 60
+    ingest_embedding_batch_size: int = 32
+
+    # --- Embedding Resilience & Cache ---
+    embedding_max_retries: int = 3
+    embedding_initial_backoff: float = 0.5
+    embedding_max_backoff: float = 10.0
+    embedding_timeout_seconds: float = 30.0
+    embedding_cache_size: int = 512
+
+    # --- Infrastructure & Multi-Tenancy ---
+    database_url: str = "postgresql+psycopg://atlas:atlas@postgres:5432/atlas"
+    mock_api_url: str = "http://mock_api:8001"
+    registered_tenants: list[str] = Field(
+        default_factory=lambda: ["acme", "globex", "initech", "soylent"]
+    )
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    def psycopg_dsn(self) -> str:
+        """Return a psycopg3-compatible PostgreSQL connection URI."""
+        if self.database_url.startswith("postgresql+psycopg://"):
+            return "postgresql://" + self.database_url.removeprefix("postgresql+psycopg://")
+        return self.database_url
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached application settings instance."""
+    return Settings()
+
+
+def reset_settings() -> None:
+    """Clear the cached settings instance to reload updated environment variables."""
+    get_settings.cache_clear()
+
+
+__all__ = [
+    "Settings",
+    "get_settings",
+    "reset_settings",
+]

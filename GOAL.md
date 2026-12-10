@@ -2,8 +2,8 @@
 
 > **Governance Rule:** Follow Tier order (`Tier 1 -> Tier 2 -> Tier 3`), integrating **only selected Bonus features** into the tier/milestone they affect. Progress is tracked by flexible step-by-step **Milestones (`M1`–`M8`)** at our own pace (1 or multiple milestones per session). Tests are written blindly from specs and real-world scenarios (`tests/`), and implementation code is fixed to pass them. Every code change must pass `ruff check .`, `ruff format --check .`, `mypy .`, and `pytest`. Flow diagrams in `docs/design.md` are recorded only after real code execution.
 
-- **Current Phase:** Documentation & Governance Baseline -> Ready for Milestone `M2` (Synthetic Starter Bundle)
-- **Active Milestone:** `M1` (Architecture, ADRs & Governance Setup — In Review)
+- **Current Phase:** Milestone `M2` Complete -> Ready for Milestone `M3` (Tier 1A — Postgres+pgvector Schema, Ingestion & Hybrid Retrieval)
+- **Active Milestone:** `M3` (Tier 1A — Postgres+pgvector Schema, Ingestion & Hybrid Retrieval)
 - **Budget Tracker:** `$0.00 / $25.00 USD` (Target cap: `< $25.00 USD`; actual spend updated after real API runs)
 - **Tenants (Starter Bundle):** `acme`, `globex`, `initech`, `soylent`
 
@@ -13,8 +13,8 @@
 
 | Milestone | Scope | Component Area | Status | Done When |
 |---|---|---|---|---|
-| `M1` | Architecture, ADRs, Business Rules, Security Model & Governance Setup | `docs/`, `SECURITY.md`, `GOAL.md` | `[/]` | `docs/adr/001`–`008`, `docs/BUSINESS_RULES.md`, `docs/design.md`, `docs/flows.md`, `SECURITY.md`, and `GOAL.md` reviewed and confirmed |
-| `M2` | Synthetic Starter Bundle & Repo Skeleton (`kb/`, `mock_api/`, `tickets.json`, `orders.json`, `questions.csv`, `pyproject.toml`, `Makefile`, `docker-compose.yml`) | `kb/`, `mock_api/`, `tests/` | `[ ]` | ~60 MD/PDF docs across 4 tenants with traps, `mock_api` with fault injection, `questions.csv`, and starter/API contract tests pass with `ruff` + `mypy` clean |
+| `M1` | Architecture, ADRs, Business Rules, Security Model & Governance Setup | `docs/`, `SECURITY.md`, `GOAL.md` | `[x]` | `docs/adr/001`–`008`, `docs/BUSINESS_RULES.md`, `docs/design.md`, `docs/flows.md`, `SECURITY.md`, and `GOAL.md` reviewed and confirmed |
+| `M2` | Synthetic Starter Bundle & Repo Skeleton (`kb/`, `mock_api/`, `tickets.json`, `orders.json`, `questions.csv`, `pyproject.toml`, `Makefile`, `docker-compose.yml`) | `kb/`, `mock_api/`, `tests/` | `[x]` | 60 docs (40 `.md`, 20 `.pdf`) across 4 tenants with traps, `mock_api` with fault injection, `questions.csv` (36 rows), `ruff check .`, `ruff format --check .`, `mypy .`, and `pytest -v` (31 passed) verified |
 | `M3` | Tier 1A — Postgres+pgvector Schema, Ingestion & Hybrid Retrieval (`C2`, `C3`, `C4`) | `ingest/`, `retrieval/`, `tests/` | `[ ]` | Spec tests for MD/PDF chunking, hybrid RRF + rerank, and cross-tenant isolation (proven to fail if filter removed) pass; real ingest flow verified & documented |
 | `M4` | Tier 1B — FastAPI Service, Grounded Citations, Session Memory, SSE & Small Web UI (Tier 1 Bonus) (`C1`, `C5`, `C6`, `C7`) | `app/`, `app/static/`, `tests/` | `[ ]` | Spec tests for API endpoints, citations/no-answer, multi-turn memory summarization (`20` msg / `5000` tok), SSE streaming, and Small Web UI pass; Tier 1 flows verified in `docs/flows.md` |
 | `M5` | Tier 2A — MCP Server, Bounded Agent Loop, Planning & Arg Validation (`A1`, `A2`, `A3`, `A7`) | `mcp_server/`, `agent/`, `tests/` | `[ ]` | Spec tests for MCP discovery/calls, step/token/time caps, logged plan, and malformed-arg rejection pass |
@@ -84,10 +84,10 @@
 
 | Item | Location | Status | Notes |
 |---|---|---|---|
-| Starter Bundle (`kb/`, `tickets.json`, `orders.json`, `mock_api/`, `questions.csv`) | `kb/`, `mock_api/`, `questions.csv` | `[ ]` | Contracts in [docs/design.md](docs/design.md); verified by `tests/` |
+| Starter Bundle (`kb/`, `tickets.json`, `orders.json`, `mock_api/`, `questions.csv`) | `kb/`, `mock_api/`, `questions.csv` | `[x]` | 60 docs (40 MD / 20 PDF), `tickets.json`, `orders.json`, `questions.csv` (36 cases), `mock_api/` verified by 31 passing tests (`ruff`, `mypy` clean) |
 | Architecture, Detailed Design & Flows | [docs/design.md](docs/design.md), [docs/flows.md](docs/flows.md) | `[/]` | Detailed design drafted; Mermaid flows recorded in `docs/flows.md` only after real code execution |
-| ADRs (`001`–`008`) | [docs/adr/](docs/adr/) | `[/]` | Drafted; awaiting review |
-| Business Rules | [docs/BUSINESS_RULES.md](docs/BUSINESS_RULES.md) | `[/]` | Drafted; awaiting review |
+| ADRs (`001`–`008`) | [docs/adr/](docs/adr/) | `[x]` | Confirmed (`001`–`008`) |
+| Business Rules | [docs/BUSINESS_RULES.md](docs/BUSINESS_RULES.md) | `[x]` | Confirmed |
 | Security Threat Model | [SECURITY.md](SECURITY.md) | `[/]` | Baseline drafted; test evidence pending implementation |
 | Evaluation Report | [eval/REPORT.md](eval/REPORT.md) | `[/]` | Template ready; numbers populated only after real `make eval` |
 | AI Usage Log & Project README | [AI_USAGE.md](AI_USAGE.md), [README.md](README.md) | `[/]` | Initial versions drafted; updated with verified commands/spend |

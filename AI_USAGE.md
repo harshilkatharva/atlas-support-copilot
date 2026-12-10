@@ -18,7 +18,9 @@ This file records where AI coding assistants were used while building **Atlas Su
 - **Manual Verification:** Reviewed all ADRs, business rules, and component contracts before starting implementation.
 
 ## 2. Starter Bundle & Implementation (`mock_api/`, `ingest/`, `retrieval/`, `agent/`, `mcp_server/`, `gateway/`, `guardrails/`, `eval/`)
-- *Entries will be added as each module is implemented and verified with `ruff check .`, `ruff format --check .`, `mypy .`, `pytest`, `docker compose up`, and `make eval`.*
+- **Starter Bundle & `mock_api/`:** Used an AI coding assistant to help generate synthetic KB documents (`kb/` across `acme`, `globex`, `initech`, `soylent`: 40 `.md` + 20 `.pdf` including superseded policy versions, messy PDF formatting, and embedded prompt-injection traps), `tickets.json`, `orders.json`, `questions.csv` (36 sample questions), the FastAPI `mock_api/` service (with tenant checks, idempotent refund drafts, and `/_faults` / header fault injection), `pyproject.toml`, `.env.example`, `Makefile`, `docker-compose.yml`, and `.github/workflows/ci.yml`.
+- **Manual / Local Verification (M2):** Ran `.venv/bin/ruff check .` (0 errors), `.venv/bin/ruff format --check .` (30 files formatted), `.venv/bin/mypy .` (0 errors in 14 source files), and `.venv/bin/pytest -v` (`31 passed` across `tests/test_mock_api.py` and `tests/test_starter_bundle.py`).
+- *Entries for `ingest/`, `retrieval/`, `app/`, `agent/`, `mcp_server/`, `gateway/`, `guardrails/`, and `eval/` will be added as each milestone is implemented and verified.*
 
 ## 3. Observed Total Model Spend
 - **Recorded Spend:** `$0.00 USD` (no live API calls executed yet; budget cap `< $25.00 USD`).

@@ -15,7 +15,7 @@ Atlas requires that **no component talks to model providers except `gateway/`**,
      - `JUDGE_MODEL=gemini-flash-lite-3.1`
      - `EMBEDDING_MODEL=gemini-embedding-001`
    - **Chat Fallback Provider:** Lightweight local model via `Ollama` OpenAI-compatible HTTP endpoint (`httpx`, e.g., `FALLBACK_MODEL=qwen2.5:3b` or `llama3.2:3b` in `.env`), used automatically when Gemini trips the circuit breaker or times out after retries.
-   - **Embeddings Policy (User Confirmed):** Embeddings use **only** the configured Gemini embedding model (`EMBEDDING_MODEL`), with **no local embedding fallback**, guaranteeing consistent vector geometry in `pgvector`.
+   - **Embeddings Policy & Modular Adapter (`gateway/embedding/`):** Embeddings use **only** the configured Gemini embedding model (`EMBEDDING_MODEL`), with **no local embedding fallback**, guaranteeing consistent vector geometry in `pgvector`. Implemented as the modular `gateway/embedding/` subpackage (`protocol.py`: `EmbeddingProvider`, `google_provider.py`: `GoogleEmbeddingProvider`, `manager.py`: `EmbeddingProviderManager` with `EmbeddingService` compatibility alias).
 2. **Reliability & Cost Controls (`P5`, `P6`):**
    - `httpx` / SDK timeouts + exponential backoff with full jitter (`max_retries=3`).
    - Sliding-window circuit breaker (`failure_threshold`, `recovery_timeout_seconds`) triggering automatic fallback to `Ollama` for generation.

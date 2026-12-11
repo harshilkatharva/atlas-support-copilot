@@ -1,7 +1,7 @@
 # Atlas Support Copilot — System Design Document
 
 **Version:** 1.0 (Architecture & Contracts Baseline)  
-**Target Stack:** Python 3.12+, FastAPI, Pydantic v2, PostgreSQL 16 + `pgvector`, LlamaIndex (`ingest/`), `sentence-transformers` (`retrieval/`), Official `mcp` Python SDK (`mcp_server/`), `google-genai` + `Ollama` fallback (`gateway/`), Docker Compose.
+**Target Stack:** Python 3.12+, FastAPI, Pydantic v2, PostgreSQL 16 + `pgvector`, Docling (`ingest/`), `sentence-transformers` (`retrieval/`), Official `mcp` Python SDK (`mcp_server/`), `google-genai` + `Ollama` fallback (`gateway/`), Docker Compose.
 
 ---
 
@@ -18,7 +18,7 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
 **Planned 3-Layer Component Boundaries:**
 - **Layer 1 (`app/`, `guardrails/`):** FastAPI HTTP/SSE edge (`GET /` Small Web UI [Tier 1 Bonus], `POST /chat`, `POST /ingest`, `POST /approvals/{approval_id}/decision`, `GET /healthz`, `GET /readyz`), authentication & `TenantContext`, per-tenant rate limit, bounded session memory (`20` messages or `5,000` tokens; truncating first half `~2,500` tokens and summarizing via `gateway/`), and input/output guardrails.
 - **Layer 2 (`agent/`):** Plain Python `asyncio` state machine (`Pydantic v2`) controlling planning, step/token/wall-clock caps, human-approval pause/resume, and bounded evidence reflection.
-- **Layer 3 (`ingest/`, `retrieval/`, `mcp_server/`, `gateway/`, `mock_api/`):** Postgres 16 + `pgvector` + `tsvector` storage/retrieval, MCP tool server over `mock_api`, and single `ModelGateway` choke point to Google Gemini + local Ollama chat fallback.
+- **Layer 3 (`core/`, `ingest/`, `retrieval/`, `mcp_server/`, `gateway/`, `mock_api/`):** Centralized `.env` configuration (`core/config.py`), Postgres 16 + `pgvector` + `tsvector` storage/retrieval, MCP tool server over `mock_api`, and single `ModelGateway` choke point to Google Gemini + local Ollama chat fallback.
 
 *(Separate flows, diagram slots, and concise step descriptions live in [docs/flows.md](flows.md).)*
 
@@ -34,14 +34,14 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
 > **Note:** Section-wise Mermaid flow diagrams (`2.1`–`2.6`) will be written and verified only after each subsystem's code is implemented and executed.
 
 ### 2.1 Ingestion Pipeline (`ingest/`) — `C2`
-- **Libraries:** `llama-index-core`, `llama-index-readers-file` (`PyMuPDFReader` / `fitz`), `pyyaml`, `MarkdownNodeParser`, `SentenceSplitter`, `tiktoken`, `psycopg` + `pgvector`.
-- **Target Scope:** Parse MD & messy PDFs, normalize headers/footers/tables, auto-extract metadata (`tenant`, `doc_id`, `title`, `doc_type`, `version`, `effective_date`, `status`, `supersedes`), chunk with heading breadcrumbs, embed via `gateway/` (Gemini `EMBEDDING_MODEL` only), and upsert idempotently into Postgres.
-- **Reality Flow Diagram:** *Pending `M3` implementation and execution verification.*
+- **Libraries:** `docling` (`DocumentConverter`, `HybridChunker`), `docling-core` (`OpenAITokenizer`), `pymupdf`, `pyyaml`, `tiktoken`, `psycopg` + `pgvector`.
+- **Target Scope:** `ingest/parser.py` parses both `.md` (YAML frontmatter + HTML-comment preservation) and `.pdf` documents via **Docling** (`DocumentConverter` for layout/table/OCR extraction) plus `pymupdf` metadata lookup and Northwind page-banner/page-1 metadata stripping, normalizes metadata (`tenant`, `doc_id`, `title`, `doc_type`, `version`, `effective_date`, `status`, `supersedes`), chunks via **Docling** `HybridChunker` (`ingest/chunker.py`) with `tiktoken` token bounds and `[title > section | version | effective_date | status]` breadcrumbs, embeds via the modular `gateway/embedding/` subpackage (`EmbeddingProvider`, `GoogleEmbeddingProvider`, `EmbeddingProviderManager` / `EmbeddingService` alias — Gemini `EMBEDDING_MODEL` only), and upserts idempotently into Postgres ([ADR-001](adr/001-parsing-chunking-and-kb-versioning.md)).
+- **Reality Flow Diagram:** Verified in `M3` — see [docs/flows.md](flows.md#2-ingestion-pipeline-ingest--c2).
 
 ### 2.2 Retrieval & Sanitization (`retrieval/`) — `C3`, `C4`, `P3`
 - **Libraries:** `psycopg` (async), `pgvector`, `sentence-transformers` (`cross-encoder/ms-marco-MiniLM-L-6-v2` default via `RerankerProtocol`).
-- **Target Scope:** Mandatory SQL `WHERE tenant_id = :tenant_id` (plus optional RLS) before ranking; hybrid pgvector cosine + Postgres `tsvector` GIN fused via RRF with active-version precedence; reranking; untrusted-content sanitization against indirect prompt injection.
-- **Reality Flow Diagram:** *Pending `M3` implementation and execution verification.*
+- **Target Scope:** Mandatory SQL `WHERE tenant_id = :tenant_id` (plus RLS) before ranking; hybrid pgvector cosine + Postgres `tsvector` GIN fused via RRF with active-version precedence; reranking; untrusted-content sanitization against indirect prompt injection (`sanitize_chunk_text`, `format_untrusted_source_block`).
+- **Reality Flow Diagram:** Verified in `M3` — see [docs/flows.md](flows.md#3-retrieval--sanitization-retrieval--c3-c4-p3).
 
 ### 2.3 Agent Runtime & Reflection (`agent/`) — `A2`, `A3`, `A5`, `A7`
 - **Libraries:** Python 3.12+ `asyncio`, `Pydantic v2`.
@@ -79,7 +79,8 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
 3. **`mock_api/` (`tickets.json`, `orders.json`) & MCP Tools (`mcp_server/`):**
    - `GET /tickets/{ticket_id}`, `GET /orders/{order_id}`, `POST /refunds/draft` — all enforce `X-Tenant-ID` / `tenant_id` ownership (`404`/`403` on cross-tenant access).
    - Fault-injection via headers (`X-Inject-Delay-Ms`, `X-Inject-Status`) and `POST /_faults` for deterministic `A6` and `P5` testing.
-4. **Configuration (`.env.example`):**
+4. **Configuration (`core/config.py`, `.env.example`):**
+   - Settings are loaded from `.env` via `core.config.Settings` (`pydantic-settings`).
    - `LLM_PROVIDER=gemini`, `CHAT_MODEL=gemini-flash-lite-3.5`, `JUDGE_MODEL=gemini-flash-lite-3.1`, `EMBEDDING_MODEL=gemini-embedding-001`
    - `FALLBACK_PROVIDER=ollama`, `FALLBACK_BASE_URL=http://ollama:11434/v1`, `FALLBACK_MODEL=qwen2.5:3b`
    - `RERANKER_PROVIDER=local`, `RERANKER_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2`
@@ -92,7 +93,7 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
 
 | Choice | Chosen Approach | Trade-Off Accepted |
 |---|---|---|
-| **Ingestion vs. Agent** | LlamaIndex for `ingest/` parsing + plain Python for `agent/` | Gains strong MD/PDF parsing & auto-metadata while keeping agent caps, pause/resume, and code behavior 100% transparent. |
+| **Ingestion vs. Agent** | Docling (`DocumentConverter` + `HybridChunker`) for `ingest/` + plain Python for `agent/` | Gains unified layout-aware `.md`/`.pdf`/table/OCR parsing and structure-aware chunking with concise code while keeping agent caps, pause/resume, and code behavior 100% transparent; trades ~1–2 GB of Docling dependencies/weights for layout fidelity ([ADR-001](adr/001-parsing-chunking-and-kb-versioning.md)). |
 | **Vector Store** | Single Postgres 16 + `pgvector` + FTS RRF | Avoids extra vector DB ops and makes SQL `tenant_id` isolation atomic; slightly lower peak QPS at >10M chunks than specialized engines (irrelevant at 40-tenant SaaS scale). |
 | **Reranker** | Local cross-encoder default behind `RerankerProtocol` | Zero extra API cost/rate-limit pressure during evals; adds ~250 MB RAM footprint, with `gateway/` LLM reranker pluggable later. |
 | **Embeddings vs. Chat Fallback** | Gemini-only embeddings; Ollama local fallback for chat | Guarantees zero vector-space mismatch in `pgvector`; if Gemini embedding API is down during `/chat`, vector search degrades gracefully to FTS keyword search. |

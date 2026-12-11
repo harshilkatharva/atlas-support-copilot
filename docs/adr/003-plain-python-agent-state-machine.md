@@ -18,7 +18,7 @@ The explicit state transitions are:
 
 ## Alternatives Considered
 - **LangGraph:** Provides built-in checkpointing, but introduces graph DSL abstractions and framework version overhead that obscure simple caps, custom reflection, and pause-response formatting.
-- **LangChain / LlamaIndex Agent Runners:** Harder to enforce strict per-request token/wall-clock caps and custom JSON pause responses cleanly. (LlamaIndex is still used strictly where it shines: document parsing in `ingest/` per ADR-001.)
+- **LangChain / LlamaIndex Agent Runners:** Harder to enforce strict per-request token/wall-clock caps and custom JSON pause responses cleanly.
 
 ## Consequences
 - **Positive:** Every line of orchestration, cap enforcement, error handling, and checkpoint serialization is explicit, unit-testable with `pytest`, and straightforward to inspect and modify.

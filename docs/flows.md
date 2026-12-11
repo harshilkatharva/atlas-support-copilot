@@ -11,14 +11,54 @@
 ---
 
 ## 2. Ingestion Pipeline (`ingest/`) — `C2`
-- **Short Description:** Reads `.md` and messy `.pdf` files from `kb/<tenant>/` via LlamaIndex (`MarkdownNodeParser`, `PyMuPDFReader`), auto-extracts metadata (`tenant`, `doc_id`, `version`, `effective_date`, `status`), normalizes text, chunks with heading breadcrumbs (`SentenceSplitter`), batches Gemini embeddings through `gateway/`, and upserts chunks + `tsvector` into PostgreSQL + `pgvector`.
-- **Verified Flow Diagram:** *Pending `M3` implementation and execution verification.*
+- **Short Description:** Reads `.md` and `.pdf` files from `kb/<tenant>/` using **Docling** (`DocumentConverter` for both Markdown and PDF layout/table/OCR conversion) + YAML frontmatter / `pymupdf` metadata lookup, strips page banners and page-1 metadata lines, checks `content_hash` idempotency, chunks via **Docling** `HybridChunker` (`OpenAITokenizer` + `tiktoken`) with `[title > section | version | effective_date | status]` breadcrumbs, batches Gemini embeddings through `gateway.embedding` (`EmbeddingProviderManager` / `EmbeddingService` -> `GoogleEmbeddingProvider`), and upserts into PostgreSQL + `pgvector` (`kb_documents`, `kb_chunks`).
+- **Verified Flow Diagram (`M3`):**
+
+```mermaid
+flowchart LR
+    CLI["ingest.cli / IngestionPipeline.ingest_directory()"] --> Disc["discover_kb_files(kb_dir, tenant_id)"]
+    Disc --> Parse["parse_document(): Docling DocumentConverter (.md + .pdf) + frontmatter/page-1 metadata"]
+    Parse --> HashCheck{"!force_reindex and store.get_document_hash() == content_hash?"}
+    HashCheck -- "Yes" --> Skip["Skip unchanged doc (result.skipped += 1)"]
+    HashCheck -- "No" --> Chunk["chunk_document(): Docling HybridChunker + OpenAITokenizer + breadcrumb prefix"]
+    Chunk --> Embed["EmbeddingProviderManager (EmbeddingService) -> EmbeddingProvider / GoogleEmbeddingProvider (Gemini, batched + retries)"]
+    Embed --> Upsert[("PGVectorStoreAdapter.upsert_document_and_chunks() -> kb_documents + kb_chunks (RLS, HNSW, GIN tsv)")]
+```
 
 ---
 
 ## 3. Retrieval & Sanitization (`retrieval/`) — `C3`, `C4`, `P3`
-- **Short Description:** Embeds the query via `gateway/` (Gemini `EMBEDDING_MODEL`, falling back to FTS-only if embeddings fail), runs mandatory `WHERE tenant_id = :tenant_id` vector cosine + Postgres `tsvector` queries, fuses candidates with RRF + active-version boost, reranks via local cross-encoder (`RerankerProtocol`), and sanitizes/wraps untrusted chunks against indirect prompt injection.
-- **Verified Flow Diagram:** *Pending `M3` implementation and execution verification.*
+- **Short Description:** `RetrievalService.search()` validates non-empty `tenant_id`, dispatches `hybrid` / `dense` / `sparse` search via `PGVectorStoreAdapter` (mandatory SQL `WHERE tenant_id = %s` prior to ranking + `app.current_tenant` RLS), degrades `hybrid` to `search_keyword()` if Gemini embeddings fail, fuses via `reciprocal_rank_fusion()` (`k=60`, active-version boost), optionally reranks with `CrossEncoderReranker`, and neutralizes indirect prompt injections via `sanitize_chunk_text()`.
+- **Verified Flow Diagram (`M3`):**
+
+```mermaid
+flowchart TD
+    Req["RetrievalQuery(tenant_id, query, search_mode, rerank, sanitize)"] --> ValTenant{"Valid non-empty tenant_id?"}
+    ValTenant -- "No" --> ErrTenant["Raise TenantIsolationError"]
+    ValTenant -- "Yes" --> Mode{"search_mode"}
+
+    Mode -- "sparse" --> FTSOnly["PGVectorStoreAdapter.search_keyword() (WHERE tenant_id = %s + RLS)"]
+    Mode -- "dense or hybrid" --> EmbedQ["EmbeddingProviderManager.embed_query() (EmbeddingService, LRU cache + Gemini)"]
+    EmbedQ -- "EmbeddingError / Timeout / ConnectionError (hybrid)" --> Degrade["Log RETRIEVAL_DEGRADED_SPARSE -> search_keyword()"]
+    EmbedQ -- "OK (dense)" --> VecOnly["PGVectorStoreAdapter.search_vector() (WHERE tenant_id = %s + RLS)"]
+    EmbedQ -- "OK (hybrid)" --> Gather["asyncio.gather(search_vector(), search_keyword())"]
+    Gather --> RRF["reciprocal_rank_fusion(k=60, active_version_boost=1.25, superseded_penalty=0.75)"]
+
+    FTSOnly --> RerankGate
+    Degrade --> RerankGate
+    VecOnly --> RerankGate
+    RRF --> RerankGate{"rerank && enable_reranking && reranker?"}
+
+    RerankGate -- "Yes" --> Rerank["CrossEncoderReranker.rerank() (asyncio.to_thread)"]
+    Rerank -- "Exception" --> Slice["Fallback: pre-rerank top_k slice"]
+    RerankGate -- "No" --> Slice
+
+    Rerank --> SanitizeGate{"query.sanitize?"}
+    Slice --> SanitizeGate
+    SanitizeGate -- "Yes" --> Sanitize["sanitize_chunk_text() -> replace INJECTION_PATTERNS + set injection_detected"]
+    SanitizeGate -- "No" --> Resp["Return RetrievalResponse"]
+    Sanitize --> Resp
+```
 
 ---
 

@@ -43,6 +43,6 @@ This document defines the security threat model, planned/implemented controls, v
 The following controls are **not** implemented in this local Docker Compose build and are documented intentionally:
 1. **Full IdP / OIDC JWT Verification:** Tenant identity relies on `X-Tenant-ID` (+ optional API key mapping) rather than external OAuth2/OIDC signed JWTs from an enterprise IdP.
 2. **Service-to-Service mTLS:** Internal traffic between `app`, `mcp_server`, `mock_api`, `ollama`, and `postgres` runs over a private Docker Compose network without mutual TLS certificates.
-3. **Scanned Image PDF OCR & Malware Scanning:** `ingest/` parses born-digital PDFs via LlamaIndex/`PyMuPDFReader` and does not run an antivirus scanner or OCR engine on uploaded binaries.
+3. **Malware Scanning & Arbitrary Upload Formats:** `ingest/parser.py` uses **Docling** (`DocumentConverter`) for layout/table/OCR parsing of `.pdf` files alongside `.md` frontmatter parsing ([ADR-001](docs/adr/001-parsing-chunking-and-kb-versioning.md)), and restricts ingestion to `.md` and `.pdf` in `discover_kb_files()`. It does not run an antivirus/malware scanner on untrusted external file uploads.
 4. **Tamper-Evident WORM Audit Storage:** Approval and trace logs are stored in PostgreSQL rather than shipped to immutable object storage (e.g., S3 Object Lock) or an external SIEM.
 5. **Embedding-Specific Adversaries / Membership Inference:** No differential privacy or adversarial embedding perturbation defenses are applied.

@@ -1,0 +1,78 @@
+"""Blind specification tests for prompts.manager (PromptTemplateManager)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import jinja2
+import pytest
+from prompts.manager import PromptTemplateManager
+
+
+def test_prompt_manager_loads_repo_v1_metadata_and_renders_builtin_templates() -> None:
+    """PromptTemplateManager loads v1/metadata.json and renders v1/rag_chat and v1/memory_summary."""
+    manager = PromptTemplateManager()
+
+    meta = manager.get_metadata("v1")
+    assert isinstance(meta, dict)
+    assert meta.get("version") == "v1"
+
+    rag_sys, rag_user = manager.render_rag_chat_prompts(
+        tenant_id="acme",
+        query="What is Acme's active refund window?",
+        context='<untrusted_source_context doc_id="acme-refund-v2">14 calendar days.</untrusted_source_context>',
+        session_summary="Customer asked about order ORD-1042.",
+    )
+    assert isinstance(rag_sys, str) and rag_sys.strip()
+    assert isinstance(rag_user, str) and rag_user.strip()
+    assert "acme" in rag_sys.lower() or "acme" in rag_user.lower()
+    assert "14 calendar days" in rag_user
+    assert "What is Acme's active refund window?" in rag_user
+
+    mem_sys, mem_user = manager.render_memory_summary_prompts(
+        existing_summary="Earlier turns covered ORD-1042.",
+        transcript="user: Check refund eligibility\nassistant: Eligible within 14 days.",
+        max_tokens=600,
+    )
+    assert isinstance(mem_sys, str) and mem_sys.strip()
+    assert isinstance(mem_user, str) and mem_user.strip()
+    assert "ORD-1042" in mem_user
+    assert "Eligible within 14 days" in mem_user
+
+
+def test_prompt_manager_strict_undefined_missing_template_and_versioning(tmp_path: Path) -> None:
+    """PromptTemplateManager enforces Jinja2 StrictUndefined, FileNotFoundError, and version selection."""
+    for version in ("v1", "v2"):
+        v_dir = tmp_path / version
+        v_dir.mkdir(parents=True)
+        (v_dir / "metadata.json").write_text(
+            json.dumps({"version": version, "description": f"Prompt pack {version}"}),
+            encoding="utf-8",
+        )
+        (v_dir / "greeting.j2").write_text(
+            f"[{version}] Tenant={{{{ tenant_id }}}}: {{{{ query }}}}",
+            encoding="utf-8",
+        )
+
+    manager = PromptTemplateManager(base_dir=tmp_path, default_version="v1")
+
+    assert manager.get_metadata()["version"] == "v1"
+    assert manager.get_metadata("v2")["version"] == "v2"
+
+    rendered_v1 = manager.render_template("greeting.j2", tenant_id="acme", query="SLA terms")
+    assert rendered_v1 == "[v1] Tenant=acme: SLA terms"
+
+    rendered_v2 = manager.render_template(
+        "greeting.j2", version="v2", tenant_id="globex", query="NCCL error"
+    )
+    assert rendered_v2 == "[v2] Tenant=globex: NCCL error"
+
+    with pytest.raises(jinja2.UndefinedError):
+        manager.render_template("greeting.j2", tenant_id="acme")
+
+    with pytest.raises(FileNotFoundError):
+        manager.render_template("nonexistent_template.j2", tenant_id="acme")
+
+    with pytest.raises(FileNotFoundError):
+        manager.get_metadata("v99")

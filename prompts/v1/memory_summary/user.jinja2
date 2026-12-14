@@ -1,0 +1,13 @@
+{% if existing_summary %}
+Existing summary:
+{{ existing_summary }}
+
+{% endif %}
+Older conversation turns to compact:
+{% if transcript %}
+{{ transcript }}
+{% else %}
+{% for turn in dropped_turns %}
+- {{ turn.role | upper }}: {{ turn.content }}
+{% endfor %}
+{% endif %}

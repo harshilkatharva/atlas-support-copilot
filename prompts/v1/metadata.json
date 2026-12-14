@@ -1,0 +1,10 @@
+{
+  "version": "v1",
+  "description": "Default Atlas Support Copilot prompt templates with grounded citations, untrusted-context XML isolation, selective message pinning, and bounded memory summarization.",
+  "templates": [
+    "rag_chat/system.jinja2",
+    "rag_chat/user.jinja2",
+    "memory_summary/system.jinja2",
+    "memory_summary/user.jinja2"
+  ]
+}

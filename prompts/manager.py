@@ -1,0 +1,139 @@
+"""Versioned Jinja2 prompt template loader and renderer."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import jinja2
+
+from core.config import get_settings
+
+_DEFAULT_PROMPTS_DIR = Path(__file__).resolve().parent
+
+
+class PromptTemplateManager:
+    """Loads and renders versioned Jinja2 prompt templates with StrictUndefined checks."""
+
+    def __init__(
+        self,
+        base_dir: Path | str | None = None,
+        default_version: str | None = None,
+        *,
+        prompts_dir: Path | str | None = None,
+    ) -> None:
+        settings = get_settings()
+        resolved_dir = base_dir if base_dir is not None else prompts_dir
+        self.base_dir = Path(resolved_dir) if resolved_dir is not None else _DEFAULT_PROMPTS_DIR
+        self.prompts_dir = self.base_dir
+        self.default_version = str(default_version or settings.prompt_version).strip()
+        if not self.default_version:
+            raise ValueError("default_version cannot be empty.")
+
+        self.env = jinja2.Environment(
+            loader=jinja2.FileSystemLoader(str(self.base_dir)),
+            undefined=jinja2.StrictUndefined,
+            trim_blocks=True,
+            lstrip_blocks=True,
+            autoescape=False,
+        )
+
+    def _resolve_version(self, version: str | None) -> str:
+        resolved = (version or self.default_version).strip()
+        if not resolved:
+            raise ValueError("Prompt version cannot be empty.")
+        return resolved
+
+    def get_metadata(self, version: str | None = None) -> dict[str, Any]:
+        """Load and return metadata.json for the requested prompt version."""
+        ver = self._resolve_version(version)
+        meta_path = self.base_dir / ver / "metadata.json"
+        if not meta_path.exists():
+            raise FileNotFoundError(f"Prompt metadata file not found: {meta_path}")
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def render_template(
+        self,
+        relative_path: str,
+        version: str | None = None,
+        **context: Any,
+    ) -> str:
+        """Render a versioned Jinja2 template using StrictUndefined variable validation."""
+        ver = self._resolve_version(version)
+        clean_rel = relative_path.lstrip("/")
+        template_name = f"{ver}/{clean_rel}"
+        try:
+            template = self.env.get_template(template_name)
+        except jinja2.TemplateNotFound as err:
+            raise FileNotFoundError(f"Prompt template not found: {template_name}") from err
+        return template.render(**context).strip()
+
+    def render_rag_chat_prompts(
+        self,
+        *,
+        tenant_id: str,
+        query: str,
+        context: str | None = None,
+        context_blocks: str | None = None,
+        session_summary: str = "",
+        structured_output: bool = True,
+        version: str | None = None,
+    ) -> tuple[str, str]:
+        """Render and return `(system_prompt, user_prompt)` for grounded RAG chat."""
+        resolved_context = context if context is not None else (context_blocks or "")
+        system_content = self.render_template(
+            "rag_chat/system.jinja2",
+            version=version,
+            tenant_id=tenant_id,
+            structured_output=structured_output,
+        )
+        user_content = self.render_template(
+            "rag_chat/user.jinja2",
+            version=version,
+            query=query,
+            context_blocks=resolved_context,
+            session_summary=session_summary.strip(),
+        )
+        return system_content, user_content
+
+    def render_memory_summary_prompts(
+        self,
+        *,
+        existing_summary: str = "",
+        transcript: str | None = None,
+        dropped_messages: list[Any] | None = None,
+        dropped_turns: list[Any] | None = None,
+        max_tokens: int = 600,
+        version: str | None = None,
+    ) -> tuple[str, str]:
+        """Render and return `(system_prompt, user_prompt)` for session memory compaction."""
+        items = dropped_messages if dropped_messages is not None else (dropped_turns or [])
+        normalized_turns: list[dict[str, str]] = []
+        for item in items:
+            role = getattr(item, "role", None) or (
+                item.get("role") if isinstance(item, dict) else "user"
+            )
+            content = getattr(item, "content", None) or (
+                item.get("content") if isinstance(item, dict) else str(item)
+            )
+            normalized_turns.append({"role": str(role), "content": str(content)})
+
+        system_content = self.render_template(
+            "memory_summary/system.jinja2",
+            version=version,
+            max_tokens=max_tokens,
+        )
+        user_content = self.render_template(
+            "memory_summary/user.jinja2",
+            version=version,
+            existing_summary=existing_summary.strip(),
+            transcript=(transcript or "").strip(),
+            dropped_turns=normalized_turns,
+            max_tokens=max_tokens,
+        )
+        return system_content, user_content
+
+
+__all__ = ["PromptTemplateManager"]

@@ -13,8 +13,8 @@ class Settings(BaseSettings):
 
     # --- Model Gateway & Providers ---
     llm_provider: str = "gemini"
-    chat_model: str = "gemini-flash-lite-3.5"
-    judge_model: str = "gemini-flash-lite-3.1"
+    chat_model: str = "gemini-3.5-flash-lite"
+    judge_model: str = "gemini-3.1-flash-lite"
     embedding_model: str = "gemini-embedding-001"
     embedding_dimensions: int = 768
     gemini_api_key: str | None = None
@@ -42,12 +42,26 @@ class Settings(BaseSettings):
     embedding_timeout_seconds: float = 30.0
     embedding_cache_size: int = 512
 
+    # --- LLM & RAG ---
+    llm_timeout_seconds: float = 30.0
+    llm_max_retries: int = 3
+    llm_temperature: float = 0.2
+    rag_min_relevance_score: float = 0.0
+
+    # --- Session Memory Bounds & Prompts ---
+    session_max_messages: int = 20
+    session_max_tokens: int = 5000
+    session_compact_ratio: float = 0.5
+    session_summary_max_tokens: int = 600
+    prompt_version: str = "v1"
+
     # --- Infrastructure & Multi-Tenancy ---
     database_url: str = "postgresql+psycopg://atlas:atlas@postgres:5432/atlas"
     mock_api_url: str = "http://mock_api:8001"
     registered_tenants: list[str] = Field(
         default_factory=lambda: ["acme", "globex", "initech", "soylent"]
     )
+    tenant_api_keys: dict[str, str] = Field(default_factory=dict)
 
     model_config = SettingsConfigDict(
         env_file=".env",

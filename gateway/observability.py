@@ -90,6 +90,23 @@ class ObservabilityEvent(StrEnum):
     RETRIEVAL_RERANK_FAILED = "retrieval_rerank_failed"
     RETRIEVAL_INJECTION_DETECTED = "retrieval_injection_detected"
 
+    # LLM events
+    LLM_REQUEST_START = "llm_request_start"
+    LLM_REQUEST_SUCCESS = "llm_request_success"
+    LLM_REQUEST_FAILED = "llm_request_failed"
+    LLM_RETRY = "llm_retry"
+    LLM_STREAM_START = "llm_stream_start"
+    LLM_STREAM_SUCCESS = "llm_stream_success"
+    LLM_STREAM_FAILED = "llm_stream_failed"
+
+    # Memory & Chat events
+    MEMORY_COMPACTION_START = "memory_compaction_start"
+    MEMORY_COMPACTION_SUCCESS = "memory_compaction_success"
+    MEMORY_COMPACTION_FAILED = "memory_compaction_failed"
+    CHAT_REQUEST_START = "chat_request_start"
+    CHAT_REQUEST_SUCCESS = "chat_request_success"
+    CHAT_REQUEST_FAILED = "chat_request_failed"
+
 
 def is_sensitive_key(key: str) -> bool:
     """Return True if the metadata key may contain credentials or connection secrets."""

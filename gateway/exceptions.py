@@ -119,6 +119,57 @@ class IngestionError(AtlasError):
     """Raised when document discovery, parsing, or chunking fails."""
 
 
+class LLMError(AtlasError):
+    """Base exception for chat/completion model gateway errors."""
+
+
+class LLMProviderError(LLMError):
+    """Raised when an upstream LLM provider fails or rejects a request."""
+
+    def __init__(
+        self,
+        provider: str = "gemini",
+        message: str | None = None,
+        *,
+        retryable: bool = False,
+        status_code: int | None = None,
+    ) -> None:
+        if message is None:
+            resolved_message = provider
+            resolved_provider = "gemini"
+        else:
+            resolved_message = message
+            resolved_provider = provider
+        super().__init__(resolved_message, retryable=retryable)
+        self.provider = resolved_provider
+        self.status_code = status_code
+
+
+class LLMTimeoutError(LLMError):
+    """Raised when an LLM request exceeds its configured timeout or deadline."""
+
+    def __init__(self, message: str = "LLM request timed out.") -> None:
+        super().__init__(message, retryable=True)
+
+
+class LLMValidationError(LLMError):
+    """Raised when LLM request inputs fail validation."""
+
+    def __init__(self, message: str = "Invalid LLM request.") -> None:
+        super().__init__(message, retryable=False)
+
+
+class MemoryError(AtlasError):
+    """Base exception for session memory storage and compaction errors."""
+
+
+class MemoryValidationError(MemoryError):
+    """Raised when session memory arguments fail validation."""
+
+    def __init__(self, message: str = "Invalid session memory input.") -> None:
+        super().__init__(message, retryable=False)
+
+
 __all__ = [
     "AtlasError",
     "EmbeddingDimensionError",
@@ -127,6 +178,12 @@ __all__ = [
     "EmbeddingTimeoutError",
     "IncompatibleEmbeddingError",
     "IngestionError",
+    "LLMError",
+    "LLMProviderError",
+    "LLMTimeoutError",
+    "LLMValidationError",
+    "MemoryError",
+    "MemoryValidationError",
     "RetrievalError",
     "RetrievalTimeoutError",
     "TenantIsolationError",

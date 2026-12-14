@@ -14,6 +14,8 @@ from .exceptions import (
     EmbeddingDimensionError,
     IncompatibleEmbeddingError,
     IngestionError,
+    LLMValidationError,
+    MemoryValidationError,
     TenantIsolationError,
 )
 
@@ -79,6 +81,8 @@ def is_retryable_error(error: Exception) -> bool:
             EmbeddingDimensionError,
             IncompatibleEmbeddingError,
             IngestionError,
+            LLMValidationError,
+            MemoryValidationError,
         ),
     ):
         return False

@@ -1,6 +1,6 @@
 # ADR-008: Small Web UI (Tier 1 Bonus Feature)
 
-- **Status:** Accepted (User Confirmed)
+- **Status:** Accepted
 - **Date:** 2026-12-09
 - **Requirements Covered:** Tier 1 Selected Bonus (Small Web UI), `C1`, `C7`, `A4`
 

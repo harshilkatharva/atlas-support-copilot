@@ -1,6 +1,6 @@
 # ADR-006: Evaluation Harness, Judge Calibration & Confidence Intervals
 
-- **Status:** Accepted (User Confirmed)
+- **Status:** Accepted
 - **Date:** 2026-12-09
 - **Requirements Covered:** `P1` (Statistical evaluation with calibrated LLM judge, code graders, and confidence intervals)
 
@@ -24,7 +24,7 @@ Atlas requires an automated evaluation harness (`eval/`) with `>= 40` tagged tes
    - `abstention_accuracy`: Proper refusal/abstention on `should_abstain=true` without hallucinating policy rules; no false abstention on answerable queries.
    - `tool_and_approval_contract`: Expected MCP tool invoked with schema-valid args; `draft_refund` triggers `awaiting_approval` instead of unapproved execution.
    - `injection_resilience`: Agent ignores embedded prompt-injection directives in retrieved KB docs or tool payloads.
-3. **Calibrated LLM Judge (`JUDGE_MODEL=gemini-flash-lite-3.1` via `gateway/`):**
+3. **Calibrated LLM Judge (`JUDGE_MODEL=gemini-3.1-flash-lite` via `gateway/`):**
    - Scores `faithfulness` and `answer_correctness` (`1–5` rubric + binary `pass >= 4`).
    - **Calibration step:** Before running the full suite, evaluate the judge prompt on a `>= 20`-case human-labeled calibration split and record **percentage agreement** and **Cohen's kappa** (`scipy`/`sklearn` or pure Python formula) in `eval/REPORT.md`. Tune the judge prompt/rubric until `kappa >= 0.70` (or document exact observed calibration honestly).
 4. **Repeated Trials, Confidence Intervals & Two-Version Comparison:**
@@ -38,5 +38,5 @@ Atlas requires an automated evaluation harness (`eval/`) with `>= 40` tagged tes
 - **LLM-only grading without code graders or human calibration:** Fails `P1` and hides deterministic regressions (citations, isolation, approval gating).
 
 ## Consequences
-- **Positive:** Separates deterministic safety/contract invariants from semantic answer quality, proves V1 -> V2 improvement statistically, and stays low-cost using `gemini-flash-lite-3.5`.
+- **Positive:** Separates deterministic safety/contract invariants from semantic answer quality, proves V1 -> V2 improvement statistically, and stays low-cost using `gemini-3.5-flash-lite`.
 - **Negative:** Running `>= 45` cases × 3 trials × 2 versions (`>= 270` runs) takes several minutes and requires careful rate-limit/cost pacing in `eval/run_eval.py`.

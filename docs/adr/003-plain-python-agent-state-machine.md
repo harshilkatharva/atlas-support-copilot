@@ -1,6 +1,6 @@
 # ADR-003: Plain Python Async Agent State Machine
 
-- **Status:** Accepted (User Confirmed)
+- **Status:** Accepted
 - **Date:** 2026-12-09
 - **Requirements Covered:** `A1`, `A2`, `A3`, `A4`, `A5`, `A6`, `A7`
 

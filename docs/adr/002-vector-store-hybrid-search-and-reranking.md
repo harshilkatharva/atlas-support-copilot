@@ -1,6 +1,6 @@
 # ADR-002: Vector Store, Hybrid Search & Reranking
 
-- **Status:** Accepted (User Confirmed)
+- **Status:** Accepted
 - **Date:** 2026-12-09
 - **Requirements Covered:** `C3`, `C4`, Ground Rules (Postgres + pgvector default)
 

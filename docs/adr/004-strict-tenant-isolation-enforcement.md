@@ -1,6 +1,6 @@
 # ADR-004: Strict Tenant Isolation Enforcement
 
-- **Status:** Accepted (User Confirmed)
+- **Status:** Accepted
 - **Date:** 2026-12-09
 - **Requirements Covered:** `C4`, `P3`, Business Rule Sec. 1
 

@@ -1,6 +1,6 @@
 # ADR-007: LLM Gateway, Model Routing, Guardrails & Observability
 
-- **Status:** Accepted (User Confirmed)
+- **Status:** Accepted
 - **Date:** 2026-12-09
 - **Requirements Covered:** `P2`, `P3`, `P4`, `P5`, `P6`, Ground Rules (config-only models, `< $25` budget)
 
@@ -11,8 +11,8 @@ Atlas requires that **no component talks to model providers except `gateway/`**,
 1. **Single Model Choke Point (`gateway/`):**
    - All chat, planning, reflection, and judge calls route through `gateway/client.py` (`ModelGateway`).
    - **Primary Provider:** Google Gemini via the official `google-genai` SDK. Default models configured in `.env.example`:
-     - `CHAT_MODEL=gemini-flash-lite-3.5`
-     - `JUDGE_MODEL=gemini-flash-lite-3.1`
+     - `CHAT_MODEL=gemini-3.5-flash-lite`
+     - `JUDGE_MODEL=gemini-3.1-flash-lite`
      - `EMBEDDING_MODEL=gemini-embedding-001`
    - **Chat Fallback Provider:** Lightweight local model via `Ollama` OpenAI-compatible HTTP endpoint (`httpx`, e.g., `FALLBACK_MODEL=qwen2.5:3b` or `llama3.2:3b` in `.env`), used automatically when Gemini trips the circuit breaker or times out after retries.
    - **Embeddings Policy & Modular Adapter (`gateway/embedding/`):** Embeddings use **only** the configured Gemini embedding model (`EMBEDDING_MODEL`), with **no local embedding fallback**, guaranteeing consistent vector geometry in `pgvector`. Implemented as the modular `gateway/embedding/` subpackage (`protocol.py`: `EmbeddingProvider`, `google_provider.py`: `GoogleEmbeddingProvider`, `manager.py`: `EmbeddingProviderManager` with `EmbeddingService` compatibility alias).
@@ -39,3 +39,11 @@ Atlas requires that **no component talks to model providers except `gateway/`**,
 ## Consequences
 - **Positive:** Strict compliance with config-only models, clean provider swapping, resilient generation fallback, unified cost/token accounting, and complete request traceability.
 - **Negative:** Requires running an `ollama` service in Docker Compose (or mocking the OpenAI-compatible fallback endpoint in lightweight CI runs).
+
+## Update / Amendment (`M4` Memory Compaction, Pinning, `prompts/`, `rag/` & Early Cost Accounting)
+- **Amendment Date:** 2026-12-14
+- **Dynamic 50% Compaction & Summary Budget (`C6`):** Replaced the fixed `2,500`-token compaction target with `SESSION_COMPACT_RATIO=0.5` (compacting the oldest 50% of unpinned messages/tokens) and `SESSION_SUMMARY_MAX_TOKENS=600`. `SessionState.total_tokens` now includes the `summary` token count so summary growth counts toward the `SESSION_MAX_TOKENS=5000` ceiling.
+- **Selective Message Pinning:** Added `pinned: bool = False` on `ChatMessage` and `MemoryMessage` (explicitly disallowed on `role == "system"`). Compaction skips `pinned=True` turns so critical user goals/constraints (flagged via `GroundedAnswerOutput.pin_user_message` in `rag/`) and HITL approval decisions ([ADR-005](005-human-approval-pause-resume-and-idempotency.md)) are preserved.
+- **Standalone `rag/` & Versioned Jinja2 `prompts/`:** Extracted grounded RAG orchestration out of `app/` into top-level `rag/` (`rag/service.py`, `rag/models.py`) and centralized versioned Jinja2 prompt templates under `prompts/` (`prompts/manager.py`, `prompts/v1/metadata.json`, `prompts/v1/rag_chat/*.jinja2`, `prompts/v1/memory_summary/*.jinja2`, selected via `PROMPT_VERSION=v1`).
+- **Early Cost Accounting (`gateway/pricing.py`):** Added `PricingCalculator` (`gateway/pricing.py`) and `LLMUsage.cost_usd: float = 0.0` in `M4` so every `LLMProviderManager` call records USD cost early, feeding directly into `M7` per-request/per-tenant budgets and `request_traces`.
+- **Verified Gemini Model IDs:** Aligned default `.env` / gateway model identifiers (`CHAT_MODEL=gemini-3.5-flash-lite`, `JUDGE_MODEL=gemini-3.1-flash-lite`) with live Gemini API `client.models.list()` naming.

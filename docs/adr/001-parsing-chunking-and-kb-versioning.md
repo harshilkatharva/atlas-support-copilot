@@ -1,6 +1,6 @@
 # ADR-001: Parsing, Chunking Strategy & KB Versioning
 
-- **Status:** Accepted (User Confirmed)
+- **Status:** Accepted
 - **Date:** 2026-12-09
 - **Requirements Covered:** `C2`, `C5` (messy PDFs & outdated policies)
 
@@ -32,6 +32,6 @@ The Atlas knowledge base contains ~60 Markdown and PDF documents across 4 tenant
 - **Negative:** Requires consistent metadata header blocks in the starter PDFs (handled in the starter bundle contract) and targets born-digital `.md` / known-format `.pdf` files without OCR or arbitrary multi-format parsing (documented as an explicit gap in `SECURITY.md` and planned for production via `Docling`).
 
 ## Update / Amendment (`Docling` Integrated Now)
-- **Amendment Date:** 2026-12-11 (User Confirmed)
+- **Amendment Date:** 2026-12-11
 - **Updated Parsing (`Docling`):** Replaced LlamaIndex `FlatReader`/`PyMuPDFReader` and manual PDF line-unwrapping in `ingest/parser.py` with **`Docling`** (`docling.document_converter.DocumentConverter`) for both `.md` and `.pdf` documents, retaining lightweight YAML frontmatter parsing (`.md`), `pymupdf` PDF property lookup, HTML-comment preservation (`<!-- ... -->`) for injection test fixtures, and Northwind page-banner / page-1 metadata stripping.
 - **Updated Chunking (`Docling HybridChunker`):** Replaced `MarkdownNodeParser` + `SentenceSplitter` in `ingest/chunker.py` with **`Docling`** `HybridChunker` paired with `OpenAITokenizer` (`tiktoken` `cl100k_base`) bounded to `chunk_size` (`450` tokens default, reserving header budget), preserving `[title > section | version | effective_date | status]` breadcrumbs and deterministic `chunk_id`s without `llama-index` or runtime NLTK downloads.

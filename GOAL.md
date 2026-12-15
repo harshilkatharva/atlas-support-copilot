@@ -2,8 +2,8 @@
 
 > **Governance Rule:** Follow Tier order (`Tier 1 -> Tier 2 -> Tier 3`), integrating **only selected Bonus features** into the tier/milestone they affect. Progress is tracked by flexible step-by-step **Milestones (`M1`–`M8`)** at our own pace (1 or multiple milestones per session). Tests are written blindly from specs and real-world scenarios (`tests/`), and implementation code is fixed to pass them. Every code change must pass `ruff check .`, `ruff format --check .`, `mypy .`, and `pytest`. Flow diagrams in `docs/design.md` are recorded only after real code execution.
 
-- **Current Phase:** Milestone `M3` Complete -> Ready for Milestone `M4` (Tier 1B — FastAPI Service, Grounded Citations, Session Memory, SSE & Small Web UI)
-- **Active Milestone:** `M4` (Tier 1B — FastAPI Service, Grounded Citations, Session Memory, SSE & Small Web UI)
+- **Current Phase:** Milestone `M4` Complete -> Ready for Milestone `M5` (Tier 2A — MCP Server, Bounded Agent Loop, Planning & Arg Validation)
+- **Active Milestone:** `M5` (Tier 2A — MCP Server, Mock API Integration, Bounded Agent Loop, Planning & Arg Validation)
 - **Budget Tracker:** `$0.00 / $25.00 USD` (Target cap: `< $25.00 USD`; actual spend updated after real API runs)
 - **Tenants (Starter Bundle):** `acme`, `globex`, `initech`, `soylent`
 
@@ -16,7 +16,7 @@
 | `M1` | Architecture, ADRs, Business Rules, Security Model & Governance Setup | `docs/`, `SECURITY.md`, `GOAL.md` | `[x]` | `docs/adr/001`–`008`, `docs/BUSINESS_RULES.md`, `docs/design.md`, `docs/flows.md`, `SECURITY.md`, and `GOAL.md` reviewed and confirmed |
 | `M2` | Synthetic Starter Bundle & Repo Skeleton (`kb/`, `mock_api/`, `tickets.json`, `orders.json`, `questions.csv`, `pyproject.toml`, `Makefile`, `docker-compose.yml`) | `kb/`, `mock_api/`, `tests/` | `[x]` | 60 docs (40 `.md`, 20 `.pdf`) across 4 tenants with traps, `mock_api` with fault injection, `questions.csv` (36 rows), `ruff check .`, `ruff format --check .`, `mypy .`, and `pytest -v` (31 passed) verified |
 | `M3` | Tier 1A — Postgres+pgvector Schema, Ingestion & Hybrid Retrieval (`C2`, `C3`, `C4`) | `core/`, `gateway/`, `ingest/`, `retrieval/`, `tests/` | `[x]` | `ruff check .` (0 errors, 77 files formatted), `mypy .` (61 files clean), `pytest -v` (`64 passed, 1 skipped` live-Postgres integration test gated by `INTEGRATION_TEST=1`); real M3 ingest & retrieval flows verified in `docs/flows.md` |
-| `M4` | Tier 1B — FastAPI Service, Grounded Citations, Session Memory, SSE & Small Web UI (Tier 1 Bonus) (`C1`, `C5`, `C6`, `C7`) | `app/`, `app/static/`, `tests/` | `[ ]` | Spec tests for API endpoints, citations/no-answer, multi-turn memory summarization (`20` msg / `5000` tok), SSE streaming, and Small Web UI pass; Tier 1 flows verified in `docs/flows.md` |
+| `M4` | Tier 1B — FastAPI Service, Grounded Citations, Session Memory, SSE & Small Web UI (Tier 1 Bonus) (`C1`, `C5`, `C6`, `C7`) | `app/`, `memory/`, `rag/`, `prompts/`, `app/static/`, `gateway/llm/`, `gateway/pricing.py`, `tests/` | `[x]` | `.venv/bin/ruff check .` (0 errors), `.venv/bin/ruff format --check .` (116 files formatted), `.venv/bin/mypy .` (0 issues in 100 source files), `.venv/bin/pytest -q` (`111 passed, 7 skipped`), plus `INTEGRATION_TEST=1 .venv/bin/pytest tests/integration/gateway/test_google_llm_integration.py -v` (`3 passed`); modular `app/main.py` + `app/dependencies.py` + `app/routes/`, `memory/`, `rag/` + `prompts/`, `PricingCalculator`, & 50% unpinned compaction flows verified in `docs/flows.md` |
 | `M5` | Tier 2A — MCP Server, Bounded Agent Loop, Planning & Arg Validation (`A1`, `A2`, `A3`, `A7`) | `mcp_server/`, `agent/`, `tests/` | `[ ]` | Spec tests for MCP discovery/calls, step/token/time caps, logged plan, and malformed-arg rejection pass |
 | `M6` | Tier 2B — Human Approval Pause/Resume, Reflection & Tool Resilience (`A4`, `A5`, `A6`) | `agent/`, `app/`, `mcp_server/`, `tests/` | `[ ]` | Spec tests for pause/resume (`answer` + review notice + idempotency), reflection before/after, and `mock_api` fault-handling pass; Tier 2 flows verified & documented |
 | `M7` | Tier 3A — LLM Gateway (incl. Selected Bonuses: Second Provider Adapter & Per-Tenant Budgets), Guardrails, Prompt Injection & Observability (`P2`, `P3`, `P4`, `P5`, `P6`) | `gateway/`, `guardrails/`, `app/`, `tests/` | `[ ]` | Spec tests for guardrails, KB/tool injection, circuit breaker/Ollama fallback, per-tenant rate limit & budgets, and trace/cost logging pass; Tier 3 flows verified & documented |
@@ -28,13 +28,13 @@
 
 | ID | Requirement | Component | Status | Verification Evidence |
 |---|---|---|---|---|
-| `C1` | FastAPI service (`POST /chat`, `POST /ingest`, `GET /healthz`, `GET /readyz`) with Pydantic v2 schemas | `app/` | `[ ]` | Pending spec tests & OpenAPI/API suite |
+| `C1` | FastAPI service (`POST /chat`, `POST /ingest`, `GET /healthz`, `GET /readyz`) with Pydantic v2 schemas | `app/`, `rag/` | `[x]` | Verified (`app/main.py`, `app/dependencies.py`, `app/routes/{system,ingest,chat,sessions}.py`, `app/schemas.py`, `app/auth.py`, `rag/service.py`; `ruff` clean, `mypy .` 100 files clean, `pytest -q`: `111 passed, 7 skipped`) and [docs/flows.md](docs/flows.md#1-overall-application-flow-tier-1-verified-in-m4-full-3-layer-agentic-flow-pending-m5m7) |
 | `C2` | Ingest KB (`kb/` MD + messy PDFs) using Docling + YAML/pymupdf parsing + auto-metadata (`tenant`, `source`, `section`, `version`, `status`), chunk, Gemini embed, store in Postgres+pgvector | `ingest/`, `gateway/` | `[x]` | Verified via `tests/unit/ingest/test_parser_and_chunker.py`, `tests/unit/gateway/test_embedding_service.py`, [ADR-001](docs/adr/001-parsing-chunking-and-kb-versioning.md), and [docs/flows.md](docs/flows.md#2-ingestion-pipeline-ingest--c2) |
 | `C3` | Hybrid search (pgvector cosine + Postgres `tsvector` FTS via RRF) + local cross-encoder reranker (`RerankerProtocol`) | `retrieval/` | `[x]` | Verified via `tests/unit/retrieval/test_fusion_reranker_sanitizer.py`, `tests/unit/retrieval/test_tenant_isolation_and_service.py`, [ADR-002](docs/adr/002-vector-store-hybrid-search-and-reranking.md), and [docs/flows.md](docs/flows.md#3-retrieval--sanitization-retrieval--c3-c4-p3) |
-| `C4` | Strict tenant isolation (API auth/header, mandatory SQL `tenant_id` filter + optional RLS, `mock_api` enforcement) | `retrieval/`, `app/`, `mock_api/` | `[/]` | Retrieval SQL + RLS + `enforce_tenant_filter=False` failure proof + `mock_api` tenant checks verified (`64 passed`); API edge `app/` pending `M4` |
-| `C5` | Grounded answers with source citations; explicit abstention when context does not support an answer | `app/`, `retrieval/` | `[ ]` | Pending citation + no-answer test cases |
-| `C6` | Per-session conversation memory bounded at `20` messages or `5,000` tokens; truncates first half (`~2,500` tokens) and summarizes via `gateway/` | `app/`, `gateway/`, Postgres | `[ ]` | Pending multi-turn compaction & summary test |
-| `C7` | Streaming responses over Server-Sent Events (`text/event-stream`) | `app/` | `[ ]` | Pending SSE client script & spec test |
+| `C4` | Strict tenant isolation (API auth/header, mandatory SQL `tenant_id` filter + optional RLS, `mock_api` enforcement) | `retrieval/`, `app/`, `mock_api/` | `[x]` | Verified across `app/auth.py` (`resolve_tenant_context`, `verify_body_tenant`), `PostgresSessionStore` SQL + RLS, `PGVectorStoreAdapter` SQL + RLS + `enforce_tenant_filter=False` failure proof, and `mock_api` (`111 passed`) |
+| `C5` | Grounded answers with source citations; explicit abstention when context does not support an answer | `rag/`, `prompts/`, `retrieval/` | `[x]` | Verified via `rag/service.py` (`RAGChatService`, `_build_grounded_citations(..., allow_fallback=not abstained)`), `rag/models.py` (`GroundedAnswerOutput.cited_chunk_ids`), `prompts/manager.py` (`prompts/v1/`), and `gateway/pricing.py` (`PricingCalculator` / `LLMUsage.cost_usd`) in `pytest -q` (`111 passed, 7 skipped`) + live Gemini LLM tests (`3 passed`) |
+| `C6` | Per-session conversation memory bounded at `20` messages or `5,000` tokens (incl. `summary`); compacts `50%` of unpinned turns (`SESSION_SUMMARY_MAX_TOKENS=600`) via `gateway/` while preserving `pinned=True` turns | `memory/`, `prompts/`, `gateway/`, Postgres | `[x]` | Verified via `memory/` (`SessionMemoryManager`, `PostgresSessionStore`, `InMemorySessionStore`, `TiktokenCounter`), `prompts/manager.py`, and `gateway/llm/` (`LLMProviderManager` + `PricingCalculator`) in `pytest -q` (`111 passed`) and [docs/flows.md](docs/flows.md#4-llm-gateway-session-memory--rag-chat-flows-gatewayllm-gatewaypricingpy-memory-prompts-rag--c5-c6) |
+| `C7` | Streaming responses over Server-Sent Events (`text/event-stream`) | `app/`, `rag/` | `[x]` | Verified via `POST /chat` (`stream=true`), `rag/service.py` (`stream_answer` with `_split_clean_stream_text`, `_extract_stream_citations_trailer`, `citations` in `event: done`), `app/sse_client.py`, and `app/static/app.js` in `pytest -q` (`111 passed`) + live stream test |
 
 ---
 
@@ -73,7 +73,7 @@
 
 | Bonus Feature | Affected Tier / Milestone | Status | Notes |
 |---|---|---|---|
-| **Small Web UI (`GET /`)** | Tier 1 (`M4`) | `[ ]` | Lightweight vanilla HTML/JS UI served by FastAPI for tenant chat, SSE, citations & HITL approval ([ADR-008](docs/adr/008-small-web-ui.md)) |
+| **Small Web UI (`GET /`)** | Tier 1 (`M4`) | `[x]` | Verified vanilla HTML/JS UI (`app/main.py`, `app/static/index.html`, `app/static/app.js`, `app/static/styles.css`) for tenant chat, SSE, citations, session history & HITL controls ([ADR-008](docs/adr/008-small-web-ui.md)) |
 | **Second Model Provider Behind an Adapter (`Ollama` local chat fallback)** | Tier 3 (`P5` / `M7`) | `[ ]` | Integrated into `gateway/` via `ModelAdapter` protocol ([ADR-007](docs/adr/007-llm-gateway-models-and-guardrails.md)) |
 | **LLM Gateway with Per-Tenant Budgets** | Tier 3 (`P6` / `M7`) | `[ ]` | Extends `gateway/` per-request/daily caps to per-tenant spend enforcement |
 | *Other Optional Bonuses (Billing/Technical Multi-Agent Routing, Red-Team Report, Live Cloud Deploy)* | `TBD` | *Not Selected* | Excluded unless explicitly confirmed for inclusion in an affected tier |
@@ -85,7 +85,7 @@
 | Item | Location | Status | Notes |
 |---|---|---|---|
 | Starter Bundle (`kb/`, `tickets.json`, `orders.json`, `mock_api/`, `questions.csv`) | `kb/`, `mock_api/`, `questions.csv` | `[x]` | 60 docs (40 MD / 20 PDF), `tickets.json`, `orders.json`, `questions.csv` (36 cases), `mock_api/` verified by 31 passing tests (`ruff`, `mypy` clean) |
-| Architecture, Detailed Design & Flows | [docs/design.md](docs/design.md), [docs/flows.md](docs/flows.md) | `[/]` | Detailed design drafted; M3 ingest & retrieval Mermaid flows verified in `docs/flows.md`; M4–M8 flows pending execution |
+| Architecture, Detailed Design & Flows | [docs/design.md](docs/design.md), [docs/flows.md](docs/flows.md) | `[/]` | Detailed design updated for M4 amendment; M3 ingest/retrieval and M4 Tier 1 / `rag/` + `prompts/` / 50% unpinned compaction Mermaid flows verified in `docs/flows.md`; M5–M8 flows pending execution |
 | ADRs (`001`–`008`) | [docs/adr/](docs/adr/) | `[x]` | Confirmed (`001`–`008`) |
 | Business Rules | [docs/BUSINESS_RULES.md](docs/BUSINESS_RULES.md) | `[x]` | Confirmed |
 | Security Threat Model | [SECURITY.md](SECURITY.md) | `[/]` | Baseline drafted; test evidence pending implementation |
@@ -99,5 +99,5 @@
 - **Deferred Item:** Cloud provider selection and 1-page Cloud Plan (`P8`) to be finalized after Tier 1–3 completion.
 - **Active Risks:**
   1. Docling PDF layout/table parsing fidelity and dependency/runtime footprint (must preserve multi-column tables/headers accurately while keeping container build size and parse latency bounded).
-  2. Model API budget (`< $25`) during repeated `make eval` runs (`>= 40` cases × 3 trials × 2 versions); mitigated via `gemini-flash-lite-3.5` default + embedding batching/caching.
+  2. Model API budget (`< $25`) during repeated `make eval` runs (`>= 40` cases × 3 trials × 2 versions); mitigated via `gemini-3.5-flash-lite` default + embedding batching/caching.
   3. Local Ollama fallback latency/availability in CI vs Docker Compose (CI tests the fallback adapter cleanly via local/mocked endpoint without requiring GPU).

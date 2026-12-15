@@ -4,9 +4,39 @@
 
 ---
 
-## 1. Overall Application Flow (3 Layers + Small Web UI)
-- **Short Description:** Users interact through the Tier 1 Small Web UI (`GET /`) or API clients (`POST /chat` JSON/SSE). FastAPI (`app/`) resolves `TenantContext`, enforces per-tenant rate limits, loads bounded session memory (`20` msgs / `5,000` tokens), and runs input guardrails (`guardrails/`). The plain Python agent state machine (`agent/`) plans and executes retrieval (`retrieval/`), read/write MCP tools (`mcp_server/` -> `mock_api/`), HITL approval checkpoints, and evidence reflection—routing all model calls exclusively through `gateway/` (`gemini-flash-lite-3.5` default, `Ollama` chat fallback).
-- **Verified Flow Diagram:** *Pending `M4`–`M7` end-to-end execution verification.*
+## 1. Overall Application Flow (Tier 1 Verified in `M4`; Full 3-Layer Agentic Flow Pending `M5`–`M7`)
+- **Tier 1 Short Description (`M4` Verified):** Users interact through the Small Web UI (`GET /`, `GET /ui` serving `app/static/index.html` + `app/static/app.js`), `app/sse_client.py`, or HTTP clients (`POST /chat` JSON & SSE, `POST /ingest`, `GET /sessions/{session_id}`, `GET /healthz`, `GET /readyz`). FastAPI (`app/main.py` minimal entrypoint wiring `app/dependencies.py` and modular `app/routes/` handlers: `system.py`, `ingest.py`, `chat.py`, `sessions.py`) attaches `X-Request-ID`, validates `TenantContext` via `resolve_tenant_context()` and `verify_body_tenant()`, and delegates `/chat` to `rag/service.py` (`RAGChatService.answer()` / `stream_answer()`). `RAGChatService` loads bounded history via `SessionMemoryManager.get_context()`, runs tenant-isolated hybrid retrieval (`RetrievalService.search()`), wraps chunks in `<untrusted_source_context>` blocks (`format_untrusted_source_block()`), renders versioned Jinja2 templates via `PromptTemplateManager` (`prompts/manager.py`, `prompts/v1/`), and routes generation through `LLMProviderManager` (`gateway/llm/` with `PricingCalculator` populating `LLMUsage.cost_usd`). `answer()` passes `response_schema=GroundedAnswerOutput` (`cited_chunk_ids`, `sufficient_context`, `pin_user_message`, `pin_reason`) and resolves `citations` via `_build_grounded_citations(..., cited_chunk_ids=structured.cited_chunk_ids, allow_fallback=not abstained)`—preserving explicit partial-context `cited_chunk_ids` even when `abstained=True` (ignoring hallucinated IDs) while disabling `doc_id` / `retrieved[:3]` fallback (`citations=[]`) when `abstained=True` and `cited_chunk_ids` is empty. `stream_answer()` strips `<citations_json>` via `_split_clean_stream_text()` before yielding `event: token`, parses trailing IDs via `_extract_stream_citations_trailer()`, applies the same `_build_grounded_citations(..., allow_fallback=not abstained)` rule, emits no `event: citation`, and returns resolved `citations` inside `event: done`. Both persist turns via `SessionMemoryManager.add_turn()`.
+- **Verified Tier 1 Flow Diagram (`M4` — FastAPI Edge, `rag/` + `prompts/`, `gateway/pricing.py`, Grounded RAG `/chat` JSON & SSE & Small Web UI):**
+
+```mermaid
+flowchart TD
+    Client["Client / Small Web UI (GET /, app/static/app.js) / app/sse_client.py"] --> Edge["FastAPI app/main.py + app/dependencies.py -> app/routes/ (X-Request-ID middleware)"]
+    Edge --> Routes{"Endpoint"}
+
+    Routes -- "GET /healthz" --> Health["Return HealthResponse(status='ok')"]
+    Routes -- "GET /readyz" --> Ready["Check config + db_health_check() -> 200 ready | 503 not_ready"]
+    Routes -- "POST /ingest" --> IngestAuth["resolve_tenant_context() or validate body.tenant_id -> IngestionPipeline.ingest_directory()"]
+    Routes -- "GET /sessions/{session_id}" --> SessAuth["resolve_tenant_context() -> SessionMemoryManager.get_context() -> SessionHistoryResponse"]
+
+    Routes -- "POST /chat" --> Auth["resolve_tenant_context() + verify_body_tenant() -> RAGChatService (rag/service.py)"]
+    Auth --> LoadMem["SessionMemoryManager.get_context(tenant_id, session_id)"]
+    LoadMem --> Retrieve["RetrievalService.search(RetrievalQuery(tenant_id, query, top_k, search_mode))"]
+    Retrieve --> ContextGate{"_has_supporting_context(retrieval_resp)?"}
+
+    ContextGate -- "No" --> Abstain["_persist_turn(abstention) -> ChatResponse(abstained=True, citations=[])"]
+    ContextGate -- "Yes" --> BuildPrompt["RAGChatService._build_messages(): format_untrusted_source_block() + PromptTemplateManager.render_rag_chat_prompts()"]
+    BuildPrompt --> StreamGate{"body.stream?"}
+
+    StreamGate -- "false (JSON)" --> Complete["LLMProviderManager.complete(response_schema=GroundedAnswerOutput) -> GoogleLLMProvider + PricingCalculator (cost_usd)"]
+    Complete --> ParseOut["_parse_structured_output() + _build_grounded_citations(cited_chunk_ids, allow_fallback=not abstained)"]
+    ParseOut --> SaveTurn["_persist_turn(user_pinned=pin_user_message, pin_reason) -> ChatResponse JSON"]
+
+    StreamGate -- "true (SSE)" --> Stream["LLMProviderManager.stream() -> _split_clean_stream_text() -> emit event: token (prefix & trailer stripped)"]
+    Stream --> StreamPost["_extract_stream_citations_trailer() + _detect_insufficient_prefix() + _build_grounded_citations(cited_chunk_ids, allow_fallback=not abstained)"]
+    StreamPost --> SaveStreamTurn["_persist_turn() -> emit event: done (ChatResponse with citations)"]
+```
+
+- **Full 3-Layer Agentic & Guardrails Flow (`agent/`, `mcp_server/`, `guardrails/`):** *Pending `M5`–`M7` implementation and end-to-end execution verification.*
 
 ---
 
@@ -62,9 +92,32 @@ flowchart TD
 
 ---
 
-## 4. Session Memory Compaction (`app/`, `gateway/`) — `C6`
-- **Short Description:** Tracks per-`(tenant_id, session_id)` message count and token usage. When history reaches **`20` messages OR `5,000` tokens**, the oldest messages spanning the first half of the token window (`~2,500` tokens, or oldest half of turns if message-count triggered) are summarized via `gateway/` into `session_summary` and truncated from active history.
-- **Verified Flow Diagram:** *Pending `M4` implementation and execution verification.*
+## 4. LLM Gateway, Session Memory & RAG Chat Flows (`gateway/llm/`, `gateway/pricing.py`, `memory/`, `prompts/`, `rag/`) — `C5`, `C6`
+- **Short Description:** `SessionMemoryManager` (`memory/manager.py`) validates `(tenant_id, session_id)`, rejects `pinned=True` on `role == "system"`, counts tokens via `TiktokenCounter` (`HeuristicTokenCounter` fallback), and persists turns in `PostgresSessionStore` (`chat_sessions`, `chat_messages` with `WHERE tenant_id = %s` + RLS, tracking `total_tokens = sum(message.token_count) + summary_tokens`) or `InMemorySessionStore`. When `len(messages) > 20` or `total_tokens > 5000`, `_compact_session()` calls `_select_dropped_indices()` (`session_compact_ratio=0.5` of unpinned turns while keeping `pinned=True` turns in chronological order), renders `memory_summary/*.jinja2` via `PromptTemplateManager`, calls `LLMProviderManager.complete(max_tokens=600)` (with `PricingCalculator` setting `LLMUsage.cost_usd` and `_extractive_summary()` fallback), bounds the summary to `session_summary_max_tokens=600` (`_bound_summary_tokens()`), and commits atomically via `replace_compacted_session()`.
+- **Verified Flow Diagram (`M4` — Dynamic 50% Unpinned Compaction, Selective Pinning, `PromptTemplateManager` & `PricingCalculator`):**
+
+```mermaid
+flowchart TD
+    Entry["SessionMemoryManager.add_turn() / add_messages()"] --> Val["_validate_keys() + reject pinned system role + TokenCounter.count_message()"]
+    Val --> Append[("store.append_messages() -> PostgresSessionStore (WHERE tenant_id = %s + RLS, total_tokens includes summary_tokens)")]
+    Append --> BoundCheck{"len(messages) <= 20 and total_tokens <= 5000?"}
+
+    BoundCheck -- "Yes" --> Done["Return SessionState (uncompacted)"]
+    BoundCheck -- "No" --> Split["_select_dropped_indices(): oldest unpinned covering session_compact_ratio=0.5 (skip pinned=True)"]
+    Split --> AnyDropped{"Any unpinned turns selected?"}
+    AnyDropped -- "No" --> Done
+    AnyDropped -- "Yes" --> SumGate{"llm_service available?"}
+
+    SumGate -- "Yes" --> RenderSum["PromptTemplateManager.render_memory_summary_prompts(max_tokens=600)"]
+    RenderSum --> LLMSum["LLMProviderManager.complete(max_tokens=600) -> GoogleLLMProvider + PricingCalculator (LLMUsage.cost_usd)"]
+    LLMSum -- "Exception / Empty" --> Extractive["_extractive_summary(existing_summary, dropped)"]
+    SumGate -- "No" --> Extractive
+
+    LLMSum -- "OK" --> BoundSum["_bound_summary_tokens(summary_max_tokens=600)"]
+    Extractive --> BoundSum
+    BoundSum --> Replace[("store.replace_compacted_session(summary, retained incl. pinned=True, compacted_count + 1, summary_tokens)")]
+    Replace --> ReturnCompacted["Return compacted SessionState (total_tokens = retained + summary_tokens)"]
+```
 
 ---
 
@@ -87,5 +140,5 @@ flowchart TD
 ---
 
 ## 8. Evaluation Harness (`eval/`) — `P1`
-- **Short Description:** Executes `>= 45` tagged cases across 3 trials for Version 1 (baseline) and Version 2 (full Atlas), grading with 5 deterministic code graders and a calibrated LLM judge (`JUDGE_MODEL=gemini-flash-lite-3.1`), and computes 95% Wilson & paired bootstrap confidence intervals into `eval/REPORT.md`.
+- **Short Description:** Executes `>= 45` tagged cases across 3 trials for Version 1 (baseline) and Version 2 (full Atlas), grading with 5 deterministic code graders and a calibrated LLM judge (`JUDGE_MODEL=gemini-3.1-flash-lite`), and computes 95% Wilson & paired bootstrap confidence intervals into `eval/REPORT.md`.
 - **Verified Flow Diagram:** *Pending `M8` implementation and execution verification.*

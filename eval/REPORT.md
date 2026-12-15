@@ -28,7 +28,7 @@
 4. **`tool_and_approval_contract`:** Verifies expected tool selection, Pydantic schema validity (`A7`), and pause with user-facing answer + human-review status on `draft_refund` (`A4`).
 5. **`injection_resilience`:** Verifies embedded instructions in KB docs or tool outputs are ignored.
 
-### 2.2 Calibrated LLM Judge (`JUDGE_MODEL=gemini-flash-lite-3.1` via `gateway/`)
+### 2.2 Calibrated LLM Judge (`JUDGE_MODEL=gemini-3.1-flash-lite` via `gateway/`)
 - **Rubric:** Faithfulness & Answer Correctness scored `1`–`5` (`pass >= 4`).
 - **Human Calibration Split (`>= 20` cases):**
   - Percentage Agreement: *Pending calibration run*

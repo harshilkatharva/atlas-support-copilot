@@ -12,7 +12,7 @@
 3. **Layer 3 — Backends (`ingest/`, `retrieval/`, `mcp_server/`, `gateway/`):**
    - `ingest/` & `retrieval/`: Docling PDF parsing + YAML/`pymupdf` metadata & `tiktoken` chunking -> PostgreSQL 16 + `pgvector` + `tsvector` RRF hybrid search + local cross-encoder reranker (`RerankerProtocol`, swappable to `gateway/`).
    - `mcp_server/`: Official `mcp` Python SDK exposing `get_ticket`, `get_order_status`, and `draft_refund` over `mock_api`.
-   - `gateway/`: Single choke point for all model calls (`google-genai` defaults `CHAT_MODEL=gemini-flash-lite-3.5`, `JUDGE_MODEL=gemini-flash-lite-3.1`, and `EMBEDDING_MODEL=gemini-embedding-001` configured in `.env`, plus lightweight local `Ollama` chat fallback; no embedding fallback).
+   - `gateway/`: Single choke point for all model calls (`google-genai` defaults `CHAT_MODEL=gemini-3.5-flash-lite`, `JUDGE_MODEL=gemini-3.1-flash-lite`, and `EMBEDDING_MODEL=gemini-embedding-001` configured in `.env`, plus lightweight local `Ollama` chat fallback; no embedding fallback).
 
 ---
 

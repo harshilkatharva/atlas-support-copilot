@@ -1,7 +1,7 @@
 # Atlas Support Copilot — System Design Document
 
 **Version:** 1.0 (Architecture & Contracts Baseline)  
-**Target Stack:** Python 3.12+, FastAPI, Pydantic v2, PostgreSQL 16 + `pgvector`, Docling (`ingest/`), `sentence-transformers` (`retrieval/`), Official `mcp` Python SDK (`mcp_server/`), `google-genai` + `Ollama` fallback (`gateway/`), Docker Compose.
+**Target Stack:** Python 3.12+, FastAPI, Pydantic v2, Jinja2 (`prompts/`), PostgreSQL 16 + `pgvector`, Docling (`ingest/`), `sentence-transformers` (`retrieval/`), Official `mcp` Python SDK (`mcp_server/`), `google-genai` + `Ollama` fallback (`gateway/`), Docker Compose.
 
 ---
 
@@ -11,21 +11,21 @@
 
 All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No component outside `gateway/` communicates directly with Gemini or Ollama. All model names live in `.env` / environment configuration—never hardcoded in Python.
 
-### 1.1 Overall Application Flow (Pending Reality Verification)
+### 1.1 Overall Application Flow (Tier 1 Verified in `M4`; Agentic Layers Pending `M5`–`M7`)
 
-> **Flow Governance Rule:** Execution flow diagrams are **not assumed upfront**. This section will be populated with a verified Mermaid diagram only after end-to-end code across Layers 1–3 is implemented, executed, and observed in runtime tests.
+> **Flow Governance Rule:** Execution flow diagrams are **not assumed upfront**. Tier 1 (`M4`) FastAPI edge, `rag/` + `prompts/`, `gateway/pricing.py`, grounded RAG `/chat` (JSON & SSE), Small Web UI, and dynamic 50% unpinned session memory compaction flows are implemented and verified in [docs/flows.md](flows.md#1-overall-application-flow-tier-1-verified-in-m4-full-3-layer-agentic-flow-pending-m5m7) and [docs/flows.md](flows.md#4-llm-gateway-session-memory--rag-chat-flows-gatewayllm-gatewaypricingpy-appmemory-prompts-rag--c5-c6). The full 3-layer agentic flow diagram will be recorded after `M5`–`M7` end-to-end execution.
 
 **Planned 3-Layer Component Boundaries:**
-- **Layer 1 (`app/`, `guardrails/`):** FastAPI HTTP/SSE edge (`GET /` Small Web UI [Tier 1 Bonus], `POST /chat`, `POST /ingest`, `POST /approvals/{approval_id}/decision`, `GET /healthz`, `GET /readyz`), authentication & `TenantContext`, per-tenant rate limit, bounded session memory (`20` messages or `5,000` tokens; truncating first half `~2,500` tokens and summarizing via `gateway/`), and input/output guardrails.
-- **Layer 2 (`agent/`):** Plain Python `asyncio` state machine (`Pydantic v2`) controlling planning, step/token/wall-clock caps, human-approval pause/resume, and bounded evidence reflection.
-- **Layer 3 (`core/`, `ingest/`, `retrieval/`, `mcp_server/`, `gateway/`, `mock_api/`):** Centralized `.env` configuration (`core/config.py`), Postgres 16 + `pgvector` + `tsvector` storage/retrieval, MCP tool server over `mock_api`, and single `ModelGateway` choke point to Google Gemini + local Ollama chat fallback.
+- **Layer 1 (`app/`, `guardrails/`):** FastAPI HTTP/SSE edge (`app/main.py` minimal entrypoint + `app/dependencies.py` + `app/routes/` routers `{system, ingest, chat, sessions}.py` serving `GET /` Small Web UI [Tier 1 Bonus], `POST /chat`, `POST /ingest`, `POST /approvals/{approval_id}/decision`, `GET /healthz`, `GET /readyz`, `GET /sessions/{session_id}`), authentication & `TenantContext`, per-tenant rate limit, bounded session memory (`SESSION_MAX_MESSAGES=20` or `SESSION_MAX_TOKENS=5000` including `summary` tokens; compacting `SESSION_COMPACT_RATIO=0.5` of unpinned turns within `SESSION_SUMMARY_MAX_TOKENS=600` while preserving `pinned=True` goals/approvals), and input/output guardrails.
+- **Layer 2 (`rag/`, `agent/`):** Standalone grounded RAG orchestration package (`rag/service.py`, `rag/models.py` with `GroundedAnswerOutput.cited_chunk_ids` and `pin_user_message`, clean customer prose free of inline chunk/doc tags, `_build_grounded_citations(..., allow_fallback=not abstained)` preserving explicit partial-context `cited_chunk_ids` while returning `[]` on abstention with empty `cited_chunk_ids`, and SSE `<citations_json>` trailer stripping delivering `citations` inside `event: done`) + plain Python `asyncio` state machine (`agent/`, `Pydantic v2`) controlling planning, step/token/wall-clock caps, human-approval pause/resume, and bounded evidence reflection.
+- **Layer 3 (`core/`, `memory/`, `prompts/`, `ingest/`, `retrieval/`, `mcp_server/`, `gateway/`, `mock_api/`):** Centralized `.env` configuration (`core/config.py`), standalone conversation/agent memory package (`memory/`), versioned Jinja2 prompt registry (`prompts/manager.py`, `prompts/v1/` via `PROMPT_VERSION=v1`), Postgres 16 + `pgvector` + `tsvector` storage/retrieval, MCP tool server over `mock_api`, and single `gateway/` choke point (including `gateway/pricing.py` `PricingCalculator` + `LLMUsage.cost_usd`, Google Gemini, and local Ollama chat fallback).
 
 *(Separate flows, diagram slots, and concise step descriptions live in [docs/flows.md](flows.md).)*
 
 ### 1.2 Why This Component Split?
-- **Layer 1 (`app/`, `guardrails/`):** Isolates HTTP/SSE transport, authentication, `TenantContext` resolution, per-tenant rate limiting, session memory summarization, and input/output guardrails from agent reasoning.
-- **Layer 2 (`agent/`):** Pure Python `asyncio` state machine (`Pydantic v2`) controlling planning, step/token/time caps, human-approval checkpoints, and reflection without framework lock-in ([ADR-003](adr/003-plain-python-agent-state-machine.md)).
-- **Layer 3 (`ingest/`, `retrieval/`, `mcp_server/`, `gateway/`):** Separates storage/search, external tool execution behind MCP, and model provider management so each backend scales, caches, and fails independently.
+- **Layer 1 (`app/`, `guardrails/`):** Isolates HTTP/SSE transport, authentication, `TenantContext` resolution, per-tenant rate limiting, session memory pinning/compaction, and input/output guardrails from reasoning.
+- **Layer 2 (`rag/`, `agent/`):** Separates standalone grounded RAG orchestration (`rag/service.py`, `rag/models.py`) and the pure Python `asyncio` agent state machine (`agent/`) from transport routes so RAG and agentic flows are cleanly reusable across API, SSE, and evaluation harnesses ([ADR-003](adr/003-plain-python-agent-state-machine.md)).
+- **Layer 3 (`core/`, `memory/`, `prompts/`, `ingest/`, `retrieval/`, `mcp_server/`, `gateway/`):** Separates centralized config, bounded/episodic memory (`memory/`), versioned Jinja2 prompt templates (`prompts/`), storage/search, external tool execution behind MCP, and model provider/pricing management (`gateway/pricing.py`) so each backend scales, caches, and fails independently.
 
 ---
 
@@ -54,7 +54,7 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
 
 ### 2.5 Guardrails, LLM Gateway & Observability (`guardrails/`, `gateway/`) — `P2`–`P6`
 - **Libraries:** `google-genai`, `httpx` (Ollama + `mock_api`), `structlog`, Postgres `request_traces`.
-- **Target Scope:** Single `ModelGateway` choke point, per-request & project USD budgets, deterministic caching, timeouts + jittered retries + circuit breaker with Ollama local chat fallback, input/output guardrails, and `request_id`-linked logs/traces.
+- **Target Scope:** Single `gateway/` choke point with `gateway/pricing.py` (`PricingCalculator` populating `LLMUsage.cost_usd` starting in `M4`), per-request & project USD budgets (`M7`), deterministic caching, timeouts + jittered retries + circuit breaker with Ollama local chat fallback, input/output guardrails, and `request_id`-linked logs/traces.
 - **Reality Flow Diagram:** *Pending `M7` implementation and execution verification.*
 
 ### 2.6 Evaluation Harness (`eval/`) — `P1`
@@ -71,7 +71,7 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
    - `GET /healthz`: Liveness (`200 OK`).
    - `GET /readyz`: Checks Postgres + `pgvector`, MCP reachability, and config (`200` | `503`).
    - `POST /ingest`: `{ "tenant_id": "acme" | "all", "path": "kb" }` -> `{ "documents_processed", "chunks_created", "skipped", "warnings" }`.
-   - `POST /chat`: `{ "tenant_id", "session_id", "query", "stream": false }` -> JSON or SSE (`token`, `plan`, `tool_call`, `approval_required`, `citation`, `done`, `error`).
+   - `POST /chat`: `{ "tenant_id", "session_id", "query", "stream": false }` -> JSON or SSE (`token`, `plan`, `tool_call`, `approval_required`, `done`, `error`; resolved `citations` with `chunk_id` are returned inside the final `done` payload rather than separate `citation` events).
    - `POST /approvals/{approval_id}/decision`: `{ "tenant_id", "decision": "approve"|"reject", "reviewer_id", "description" }` -> `{ "approval_id", "session_id", "status", "decision", "description", "answer", "draft_id" }` (also persisted into that `session_id`'s message history).
 2. **Starter Knowledge Base (`kb/<tenant>/*.md|pdf`):**
    - ~60 docs across `acme`, `globex`, `initech`, `soylent` covering `refund_policy`, `sla_terms`, `runbook`, `faq`, `release_notes`.
@@ -81,10 +81,10 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
    - Fault-injection via headers (`X-Inject-Delay-Ms`, `X-Inject-Status`) and `POST /_faults` for deterministic `A6` and `P5` testing.
 4. **Configuration (`core/config.py`, `.env.example`):**
    - Settings are loaded from `.env` via `core.config.Settings` (`pydantic-settings`).
-   - `LLM_PROVIDER=gemini`, `CHAT_MODEL=gemini-flash-lite-3.5`, `JUDGE_MODEL=gemini-flash-lite-3.1`, `EMBEDDING_MODEL=gemini-embedding-001`
+   - `LLM_PROVIDER=gemini`, `CHAT_MODEL=gemini-3.5-flash-lite`, `JUDGE_MODEL=gemini-3.1-flash-lite`, `EMBEDDING_MODEL=gemini-embedding-001`
    - `FALLBACK_PROVIDER=ollama`, `FALLBACK_BASE_URL=http://ollama:11434/v1`, `FALLBACK_MODEL=qwen2.5:3b`
    - `RERANKER_PROVIDER=local`, `RERANKER_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2`
-   - `SESSION_MAX_MESSAGES=20`, `SESSION_MAX_TOKENS=5000`, `SESSION_COMPACT_TOKENS=2500`
+   - `SESSION_MAX_MESSAGES=20`, `SESSION_MAX_TOKENS=5000`, `SESSION_COMPACT_RATIO=0.5`, `SESSION_SUMMARY_MAX_TOKENS=600`, `PROMPT_VERSION=v1`
    - `MAX_AGENT_STEPS=6`, `MAX_TOKENS_PER_REQUEST=12000`, `MAX_WALL_CLOCK_SECONDS=30`, `MAX_REQUEST_BUDGET_USD=0.05`, `DAILY_SPEND_CAP_USD=5.00`, `TENANT_RPM_LIMIT=60`
 
 ---
@@ -103,7 +103,7 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
 ## 5. Cost Control & 100,000 Requests/Month Estimate (`P6`)
 
 ### 5.1 Implemented Cost Controls
-- **Lightweight Default Models:** `gemini-flash-lite-3.5` (`CHAT_MODEL`) and `gemini-flash-lite-3.1` (`JUDGE_MODEL`) configured via `.env`.
+- **Lightweight Default Models:** `gemini-3.5-flash-lite` (`CHAT_MODEL`) and `gemini-3.1-flash-lite` (`JUDGE_MODEL`) configured via `.env`.
 - **Local Cross-Encoder Reranking:** Eliminates per-query rerank API token spend.
 - **Batching & Caching:** `ingest/` batches embeddings; `gateway/` caches repeated query embeddings and deterministic lookups (`TTL` configurable).
 - **Hard Caps:** `MAX_AGENT_STEPS=6`, `MAX_TOKENS_PER_REQUEST=12000`, `MAX_REQUEST_BUDGET_USD=0.05`, and `DAILY_SPEND_CAP_USD=5.00` keep total project build + eval spend well below the **$25.00 USD** ceiling.

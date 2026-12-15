@@ -1,6 +1,6 @@
 # Atlas Support Copilot — Business Rules & Operational Invariants
 
-This document defines the domain rules and non-negotiable system invariants for **Atlas**. Any change to these invariants requires explicit user confirmation and an update to both this document and the corresponding ADR.
+This document defines the domain rules and non-negotiable system invariants for **Atlas**. Any change to these invariants requires an explicit architecture review and an update to both this document and the corresponding ADR.
 
 ---
 
@@ -41,14 +41,14 @@ This document defines the domain rules and non-negotiable system invariants for 
 1. **Mandatory Gate for State-Changing Tools:**
    - Read-only tools (`get_ticket`, `get_order_status`) execute autonomously within agent loop caps.
    - Any state-changing tool (`draft_refund`) MUST pause execution before calling `mock_api` and persist an `approval_requests` checkpoint in Postgres.
-2. **Pause Response Contract (User-Requested Invariant):**
+2. **Pause Response Contract:**
    - When paused for approval, `/chat` (and SSE) MUST return:
      - A clear user-facing `answer` summarizing verified order/ticket details and policy eligibility findings with citations, **AND**
      - Explicit human-review status (`status: "awaiting_approval"`, `pending_action.approval_id`, `review_status: "pending_human_review"`) informing the user that the refund request is paused under human review prior to submission.
 3. **Single-Execution Idempotency & Decision Feedback to Session:**
    - Resuming via `POST /approvals/{approval_id}/decision` MUST atomically transition `pending -> approved | rejected` (`WHERE status = 'pending'`) so duplicate approvals cannot draft duplicate refunds.
    - `draft_refund` MUST send an `idempotency_key` tied to `approval_id` to `mock_api`.
-   - On **both `approve` and `reject`**, the human decision (`approved` | `rejected`), `reviewer_id`, and reviewer `description` (`comment`) MUST be returned back to the originating `session_id` (persisted as a session message in Postgres `messages` and included in the `/approvals/{approval_id}/decision` response payload).
+   - On **both `approve` and `reject`**, the human decision (`approved` | `rejected`), `reviewer_id`, and reviewer `description` (`comment`) MUST be returned back to the originating `session_id` (persisted as a `pinned=True` session message in Postgres `messages` so it survives subsequent compaction, and included in the `/approvals/{approval_id}/decision` response payload).
 4. **Validated Arguments (`A7`):**
    - All tool arguments MUST pass strict Pydantic v2 validation (positive `amount_usd`, valid tenant-scoped `order_id`, non-empty `reason`) before approval checkpoint creation or execution.
 
@@ -60,9 +60,10 @@ This document defines the domain rules and non-negotiable system invariants for 
    - `MAX_TOKENS_PER_REQUEST` (config-driven, e.g., `12000`)
    - `MAX_WALL_CLOCK_SECONDS` (config-driven, e.g., `30s`)
    - `MAX_REFLECTION_REVISIONS` (config-driven, e.g., `2`)
-2. **Session Memory Bounds (`C6`):**
-   - Per `(tenant_id, session_id)` active history is bounded by **`20` messages OR `5,000` tokens** (whichever limit is hit first).
-   - When either limit is reached, the oldest messages covering the **first half of the token window (`~2,500` tokens)** (or oldest half of messages if triggered by the `20`-message count cap before `2,500` tokens) are truncated from active history and summarized via `gateway/` (`ModelGateway`) into a persistent `session_summary`.
+2. **Session Memory Bounds, Dynamic Compaction & Selective Pinning (`C6`):**
+   - Per `(tenant_id, session_id)` active history is bounded by **`20` messages (`SESSION_MAX_MESSAGES`) OR `5,000` tokens (`SESSION_MAX_TOKENS`)** (whichever limit is hit first). `SessionState.total_tokens` MUST include both active message tokens and the `session_summary` token count so summary growth is tracked against the `5,000`-token cap.
+   - When either limit is reached, compaction targets **`SESSION_COMPACT_RATIO=0.5`** (the oldest 50% of **unpinned** messages/tokens) and summarizes them via `gateway/` (`LLMProviderManager` / `ModelGateway`) using versioned `prompts/` templates within **`SESSION_SUMMARY_MAX_TOKENS=600`**, updating `session_summary` and retaining the remaining unpinned + all pinned turns.
+   - **Selective Pinning (`pinned: bool = False`):** `ChatMessage` and `MemoryMessage` support `pinned=True` for critical user goals/constraints (e.g., via `GroundedAnswerOutput.pin_user_message` in `rag/`) and human-approval decisions (`A4`). Compaction MUST skip `pinned=True` messages, and `pinned=True` is **explicitly disallowed on `role == "system"`** (system prompts remain outside user/history pinning).
 3. **Prompt Injection & Guardrails (`P2`, `P3`):**
    - Retrieved KB chunks and tool outputs are strictly untrusted data wrapped in isolation delimiters; instructions embedded inside documents or tickets MUST NEVER trigger tool calls or override system policy.
    - Output guardrail scans for unauthorized PII/secrets leakage while avoiding over-eager refusal of legitimate support queries.

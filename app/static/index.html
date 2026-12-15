@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Atlas Support Copilot</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">ATLAS</span>
+        <div>
+          <h1>Northwind Cloud Support Copilot</h1>
+          <p class="subtitle">Multi-tenant grounded RAG with streaming &amp; session memory</p>
+        </div>
+      </div>
+
+      <div class="controls">
+        <label class="field">
+          <span>Tenant</span>
+          <select id="tenant-select" aria-label="Tenant">
+            <option value="acme">acme</option>
+            <option value="globex">globex</option>
+            <option value="initech">initech</option>
+            <option value="soylent">soylent</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Session ID</span>
+          <input id="session-input" type="text" value="session-1" aria-label="Session ID" />
+        </label>
+
+        <button id="new-session-btn" type="button" class="btn secondary">New Session</button>
+        <button id="load-history-btn" type="button" class="btn secondary">Load History</button>
+      </div>
+    </header>
+
+    <section id="summary-banner" class="summary-banner hidden" aria-live="polite">
+      <div class="summary-header">
+        <strong>Compacted Session Summary</strong>
+        <span id="compaction-badge" class="badge">0 compactions</span>
+      </div>
+      <p id="summary-text"></p>
+    </section>
+
+    <main id="chat-log" class="chat-log" aria-live="polite"></main>
+
+    <section id="approval-panel" class="approval-panel hidden" aria-live="polite">
+      <div class="approval-header">
+        <strong>Human Approval Required</strong>
+        <span id="approval-id-badge" class="badge warn">pending</span>
+      </div>
+      <pre id="approval-details" class="approval-details"></pre>
+      <div class="approval-actions">
+        <input id="approval-reviewer" type="text" placeholder="Reviewer ID (e.g. billing-lead)" />
+        <input id="approval-comment" type="text" placeholder="Decision comment / justification" />
+        <button id="approve-btn" type="button" class="btn primary">Approve</button>
+        <button id="reject-btn" type="button" class="btn danger">Reject</button>
+      </div>
+    </section>
+
+    <form id="chat-form" class="composer">
+      <input
+        id="query-input"
+        type="text"
+        placeholder="Ask a tenant-scoped policy, SLA, runbook, or billing question..."
+        autocomplete="off"
+        required
+      />
+      <button id="send-btn" type="submit" class="btn primary">Send</button>
+    </form>
+  </div>
+
+  <script src="/static/app.js" type="module"></script>
+</body>
+</html>

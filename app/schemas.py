@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.memory.models import MemoryMessage
+from memory.models import MemoryMessage
 
 
 class Citation(BaseModel):

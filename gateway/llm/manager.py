@@ -23,7 +23,7 @@ from gateway.pricing import PricingCalculator
 from gateway.resilience import RetryPolicy, execute_with_retry
 
 from .google_provider import GoogleLLMProvider
-from .models import ChatMessage, LLMResponse
+from .models import ChatMessage, LLMResponse, LLMUsage
 from .protocol import LLMProvider
 
 _logger = get_logger("atlas.gateway.llm")
@@ -49,6 +49,7 @@ class LLMProviderManager:
             temperature if temperature is not None else settings.llm_temperature
         )
         self.pricing_calculator = pricing_calculator or PricingCalculator()
+        self.last_stream_usage: LLMUsage | None = None
 
         self.providers: dict[str, LLMProvider] = {}
         self.default_provider: str | None = default_provider
@@ -243,6 +244,10 @@ class LLMProviderManager:
         target_model = str(model or self.model)
         start_time = time.perf_counter()
 
+        self.last_stream_usage = None
+        if hasattr(active_provider, "last_stream_usage"):
+            active_provider.last_stream_usage = None
+
         safe_log(
             _logger,
             logging.INFO,
@@ -264,6 +269,21 @@ class LLMProviderManager:
                 if delta:
                     yield str(delta)
 
+            stream_usage = getattr(active_provider, "last_stream_usage", None)
+            if isinstance(stream_usage, LLMUsage):
+                if stream_usage.cost_usd == 0.0 and (
+                    stream_usage.prompt_tokens > 0 or stream_usage.completion_tokens > 0
+                ):
+                    stream_usage.cost_usd = self.pricing_calculator.calculate_cost(
+                        target_model,
+                        stream_usage.prompt_tokens,
+                        stream_usage.completion_tokens,
+                    )
+                resolved_usage = stream_usage
+            else:
+                resolved_usage = LLMUsage()
+            self.last_stream_usage = resolved_usage
+
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
             safe_log(
                 _logger,
@@ -272,6 +292,10 @@ class LLMProviderManager:
                 event=ObservabilityEvent.LLM_STREAM_SUCCESS,
                 provider=active_provider.provider_name,
                 model=target_model,
+                prompt_tokens=resolved_usage.prompt_tokens,
+                completion_tokens=resolved_usage.completion_tokens,
+                total_tokens=resolved_usage.total_tokens,
+                cost_usd=resolved_usage.cost_usd,
                 latency_ms=latency_ms,
             )
         except LLMError:

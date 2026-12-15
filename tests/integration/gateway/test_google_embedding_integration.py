@@ -127,11 +127,14 @@ async def test_embedding_service_manager_live_batch_similarity_and_cache() -> No
     query_vec_first = await manager.embed_query(query_text)
     _assert_valid_normalized_vector(query_vec_first, expected_dims=768)
     assert manager.cache_misses == misses_before + 1
+    assert manager.total_cost_usd > 0.0
     assert _cosine_similarity(query_vec_first, doc_vectors[0]) > _cosine_similarity(
         query_vec_first, doc_vectors[2]
     )
 
+    cost_before_cache_hit = manager.total_cost_usd
     query_vec_second = await manager.embed_query(query_text)
     assert query_vec_second == query_vec_first
     assert manager.cache_hits == hits_before + 1
     assert manager.cache_misses == misses_before + 1
+    assert manager.total_cost_usd == cost_before_cache_hit

@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     prompt_version: str = "v1"
 
     # --- Infrastructure & Multi-Tenancy ---
+    log_level: str = "INFO"
     database_url: str = "postgresql+psycopg://atlas:atlas@postgres:5432/atlas"
     mock_api_url: str = "http://mock_api:8001"
     registered_tenants: list[str] = Field(

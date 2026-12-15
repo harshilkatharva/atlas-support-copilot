@@ -42,8 +42,40 @@ class RetryPolicy:
     timeout_seconds: float = 30.0
 
 
+_RETRY_AFTER_RE = re.compile(r"retry[-_\s]+after\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\s*s?", re.I)
+_GEMINI_RETRY_RE = re.compile(
+    r"(?:retry\s+in|retrydelay['\"]?\s*[:=])\s*['\"]?("
+    r"(?:\d+\s*h(?:\s*\d+\s*m)?(?:\s*\d+(?:\.\d+)?\s*s)?)"
+    r"|(?:\d+\s*m(?:\s*\d+(?:\.\d+)?\s*s)?)"
+    r"|(?:\d+(?:\.\d+)?\s*s?)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _parse_duration_seconds(duration_str: str) -> float | None:
+    clean = duration_str.strip().lower()
+    if not clean:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", clean):
+        return float(clean)
+
+    total = 0.0
+    matched = False
+    for pattern, multiplier in (
+        (r"(\d+)\s*h", 3600.0),
+        (r"(\d+)\s*m(?!s)", 60.0),
+        (r"(\d+(?:\.\d+)?)\s*s", 1.0),
+    ):
+        unit_match = re.search(pattern, clean)
+        if unit_match:
+            total += float(unit_match.group(1)) * multiplier
+            matched = True
+    return total if matched else None
+
+
 def extract_retry_after(error: Exception) -> float | None:
-    """Extract Retry-After duration in seconds from exception headers or message."""
+    """Extract Retry-After / Gemini retryDelay duration in seconds from headers or message."""
     headers = getattr(error, "headers", None) or getattr(
         getattr(error, "response", None), "headers", None
     )
@@ -57,8 +89,8 @@ def extract_retry_after(error: Exception) -> float | None:
             except (ValueError, TypeError):
                 pass
 
-    msg = str(error).lower()
-    match = re.search(r"retry[-_\s]+after\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\s*s?", msg)
+    msg = str(error)
+    match = _RETRY_AFTER_RE.search(msg)
     if match:
         try:
             parsed = float(match.group(1))
@@ -66,6 +98,12 @@ def extract_retry_after(error: Exception) -> float | None:
                 return parsed
         except ValueError:
             pass
+
+    gemini_match = _GEMINI_RETRY_RE.search(msg)
+    if gemini_match:
+        parsed_gemini = _parse_duration_seconds(gemini_match.group(1))
+        if parsed_gemini is not None and parsed_gemini >= 0:
+            return parsed_gemini
 
     return None
 

@@ -165,3 +165,6 @@ async def test_google_llm_provider_live_stream() -> None:
     assert len(chunks) >= 1
     assert len(full_text) > 0
     assert "99.9" in full_text
+    assert manager.last_stream_usage is not None
+    assert manager.last_stream_usage.total_tokens > 0
+    assert manager.last_stream_usage.cost_usd > 0.0

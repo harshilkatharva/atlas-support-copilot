@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
+import pytest
 from pydantic import BaseModel
 
 from app.schemas import ChatResponse
 from gateway.llm.manager import LLMProviderManager
 from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
+from gateway.observability import ObservabilityEvent
 from memory.in_memory_store import InMemorySessionStore
 from memory.manager import SessionMemoryManager
 from rag.models import GroundedAnswerOutput
@@ -662,3 +665,59 @@ async def test_rag_service_abstained_with_cited_chunk_ids_preserves_partial_cita
     assert "citations_json" not in done["answer"]
     assert [c["chunk_id"] for c in done["citations"]] == ["acme-p-2"]
     assert done["citations"][0]["doc_id"] == "acme-partial-doc-2"
+
+
+async def test_rag_service_stream_answer_emits_chat_start_and_success_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """RAGChatService.stream_answer logs CHAT_REQUEST_START and CHAT_REQUEST_SUCCESS with stream=True."""
+    llm = _StubLLMService(
+        LLMResponse(
+            content="",
+            model="fake-chat",
+            provider="fake",
+            usage=LLMUsage(prompt_tokens=40, completion_tokens=15, total_tokens=55),
+            latency_ms=2.0,
+        ),
+        stream_tokens=[
+            "Acme refund window is 14 days.",
+            '\n<citations_json>{"cited_chunk_ids": ["acme-v2-chunk-1"]}</citations_json>',
+        ],
+    )
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    retrieval = _make_retrieval_service({"acme": [_sample_acme_result()]})
+    rag = RAGChatService(retrieval_service=retrieval, llm_service=llm, memory_manager=memory)
+
+    with caplog.at_level(logging.INFO):
+        async for _ in rag.stream_answer(
+            tenant_id="acme",
+            session_id="log-stream-sess",
+            query="What is Acme's refund window?",
+        ):
+            pass
+
+    start_ev = ObservabilityEvent.CHAT_REQUEST_START
+    success_ev = ObservabilityEvent.CHAT_REQUEST_SUCCESS
+    start_logs = [
+        rec
+        for rec in caplog.records
+        if getattr(rec, "event", None) in {start_ev, getattr(start_ev, "value", None)}
+    ]
+    success_logs = [
+        rec
+        for rec in caplog.records
+        if getattr(rec, "event", None) in {success_ev, getattr(success_ev, "value", None)}
+    ]
+    assert len(start_logs) == 1
+    assert getattr(start_logs[0], "tenant_id", None) == "acme"
+    assert getattr(start_logs[0], "session_id", None) == "log-stream-sess"
+    assert getattr(start_logs[0], "stream", None) is True
+
+    assert len(success_logs) == 1
+    rec = success_logs[0]
+    assert getattr(rec, "tenant_id", None) == "acme"
+    assert getattr(rec, "session_id", None) == "log-stream-sess"
+    assert getattr(rec, "stream", None) is True
+    assert getattr(rec, "abstained", None) is False
+    assert getattr(rec, "citation_count", None) == 1
+    assert getattr(rec, "latency_ms", -1.0) >= 0.0

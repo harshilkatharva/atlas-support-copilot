@@ -25,8 +25,21 @@ _PAGE_BANNER_RE = re.compile(
     r"^\s*(?:Northwind Cloud Confidential\s*-\s*.*?\bPage\s+\d+\s+of\s+\d+|Page\s+\d+\s+of\s+\d+)\s*$",
     re.IGNORECASE,
 )
-_KV_LINE_RE = re.compile(
-    r"^(tenant|tenant_id|doc_id|title|doc_type|version|effective_date|status|supersedes)\s*:\s*(.+?)\s*$",
+_META_KEYS = (
+    "tenant",
+    "tenant_id",
+    "doc_id",
+    "title",
+    "doc_type",
+    "version",
+    "effective_date",
+    "status",
+    "supersedes",
+)
+_META_KEY_PATTERN = "|".join(_META_KEYS)
+_KV_START_RE = re.compile(rf"^(?:{_META_KEY_PATTERN})\s*:", re.IGNORECASE)
+_INLINE_KV_RE = re.compile(
+    rf"\b({_META_KEY_PATTERN})\s*:\s*(.+?)(?=\s+\b(?:{_META_KEY_PATTERN})\s*:|$)",
     re.IGNORECASE,
 )
 
@@ -101,6 +114,7 @@ def _export_docling_markdown(file_path: Path) -> tuple[str, dict[str, Any]]:
 
     body_lines: list[str] = []
     in_header_block = suffix != ".md"
+    skipped_open_fence = False
     for line in raw_md.replace("\r\n", "\n").splitlines():
         stripped = line.strip()
         if _PAGE_BANNER_RE.match(stripped):
@@ -108,10 +122,18 @@ def _export_docling_markdown(file_path: Path) -> tuple[str, dict[str, Any]]:
         if in_header_block:
             if not stripped:
                 continue
-            kv_match = _KV_LINE_RE.match(stripped)
-            if kv_match:
-                meta[kv_match.group(1).lower()] = kv_match.group(2).strip().strip("'\"")
+            if stripped in {"```", "~~~"}:
+                if not skipped_open_fence:
+                    skipped_open_fence = True
+                    continue
+                in_header_block = False
                 continue
+            if _KV_START_RE.match(stripped):
+                matches = list(_INLINE_KV_RE.finditer(stripped))
+                if matches:
+                    for kv_match in matches:
+                        meta[kv_match.group(1).lower()] = kv_match.group(2).strip().strip("'\"")
+                    continue
             in_header_block = False
         body_lines.append(line)
 
@@ -157,6 +179,9 @@ def parse_document(file_path: Path, tenant_hint: str | None = None) -> ParsedDoc
         .strip()
         .lower()
     )
+    if not derived_tenant or " " in derived_tenant or ":" in derived_tenant:
+        fallback_tenant = (tenant_hint or path.parent.name).strip().lower()
+        derived_tenant = fallback_tenant
     if not derived_tenant:
         raise TenantIsolationError(f"Could not determine tenant_id for document: {path}")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,8 @@ from gateway.exceptions import (
     EmbeddingError,
     EmbeddingProviderError,
 )
+from gateway.observability import ObservabilityEvent
+from gateway.pricing import PricingCalculator
 from gateway.resilience import RetryPolicy
 
 
@@ -294,3 +297,56 @@ async def test_embedding_provider_manager_registration_routing_and_unknown_error
 
     with pytest.raises((EmbeddingError, KeyError, ValueError)):
         await manager.embed_documents(["doc A"], provider="nonexistent-provider")
+
+
+async def test_embedding_manager_tracks_cost_logs_usage_and_skips_cost_on_cache_hit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """EmbeddingProviderManager computes USD cost from provider.last_usage, logs it, and skips cached queries."""
+
+    class _UsageProvider(_FakeEmbeddingProvider):
+        def __init__(self) -> None:
+            super().__init__(dimensions=768)
+            self.last_usage: dict[str, int] = {}
+
+        @property
+        def default_model(self) -> str:
+            return "gemini-embedding-001"
+
+        async def embed_batch(self, texts: list[str], normalize: bool = True) -> list[list[float]]:
+            self.last_usage = {"prompt_tokens": 1000, "total_tokens": 1000}
+            return await super().embed_batch(texts, normalize=normalize)
+
+    provider = _UsageProvider()
+    manager = EmbeddingProviderManager(
+        provider=provider,
+        dimensions=768,
+        pricing_calculator=PricingCalculator(),
+        retry_policy=RetryPolicy(max_retries=0, initial_backoff=0.0, max_backoff=0.0, jitter=False),
+    )
+    assert manager.total_cost_usd == 0.0
+
+    with caplog.at_level(logging.INFO):
+        await manager.embed_documents(["Acme refund policy chunk"])
+
+    assert manager.total_cost_usd == pytest.approx(0.000015)
+
+    success_event = ObservabilityEvent.EMBEDDING_REQUEST_SUCCESS
+    matching = [
+        rec
+        for rec in caplog.records
+        if getattr(rec, "event", None) in {success_event, getattr(success_event, "value", None)}
+    ]
+    assert len(matching) == 1
+    rec = matching[0]
+    assert getattr(rec, "prompt_tokens", None) == 1000
+    assert getattr(rec, "total_tokens", None) == 1000
+    assert getattr(rec, "cost_usd", None) == pytest.approx(0.000015)
+
+    # Uncached query adds another $0.000015; repeat cached query does not add cost.
+    await manager.embed_query("What is Acme's refund window?")
+    assert manager.total_cost_usd == pytest.approx(0.000030)
+
+    await manager.embed_query("What is Acme's refund window?")
+    assert manager.cache_hits == 1
+    assert manager.total_cost_usd == pytest.approx(0.000030)

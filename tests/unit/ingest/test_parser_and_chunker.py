@@ -239,6 +239,38 @@ def test_parse_prompt_injection_pdf_preserves_superseded_metadata() -> None:
     assert doc.status == "superseded"
 
 
+def test_parse_all_starter_bundle_pdfs_clean_metadata() -> None:
+    """All 20 starter-bundle PDFs parse cleanly without tenant_id or metadata pollution."""
+    pdf_files = [
+        path for path in discover_kb_files(REPO_ROOT / "kb", "all") if path.suffix.lower() == ".pdf"
+    ]
+    assert len(pdf_files) == 20
+
+    counts_by_tenant: dict[str, int] = {}
+    for pdf_path in pdf_files:
+        expected_tenant = pdf_path.parent.name
+        counts_by_tenant[expected_tenant] = counts_by_tenant.get(expected_tenant, 0) + 1
+
+        doc = parse_document(pdf_path)
+        assert isinstance(doc, ParsedDocument)
+        assert doc.tenant_id == expected_tenant
+        assert doc.tenant_id in TENANTS
+        assert " " not in doc.tenant_id
+        assert ":" not in doc.tenant_id
+        assert doc.doc_id.strip() != ""
+        assert " " not in doc.doc_id
+        assert ":" not in doc.doc_id
+        assert doc.title.strip() != ""
+        assert doc.version.strip() != ""
+        assert " " not in doc.version
+        assert ":" not in doc.version
+        assert doc.status in {"active", "superseded"}
+        assert doc.content.strip() != ""
+
+    assert set(counts_by_tenant) == set(TENANTS)
+    assert all(count == 5 for count in counts_by_tenant.values())
+
+
 def test_parse_auto_derives_tenant_from_path_or_hint(tmp_path: Path) -> None:
     """Tenant ID is auto-derived from kb/<tenant>/... when omitted in frontmatter."""
     kb_file = tmp_path / "kb" / "initech" / "01_custom_note.md"

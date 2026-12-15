@@ -233,6 +233,46 @@ class RAGChatService:
             kwargs["user_metadata"] = {"pin_reason": pin_reason}
         return await self.memory_manager.add_turn(tenant_id, session_id, **kwargs)
 
+    @staticmethod
+    def _log_chat_start(*, request_id: str, tenant_id: str, session_id: str, stream: bool) -> None:
+        safe_log(
+            _logger,
+            logging.INFO,
+            "Starting RAG chat request",
+            event=ObservabilityEvent.CHAT_REQUEST_START,
+            request_id=request_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            stream=stream,
+        )
+
+    @staticmethod
+    def _log_chat_success(
+        *,
+        request_id: str,
+        tenant_id: str,
+        session_id: str,
+        abstained: bool,
+        user_pinned: bool,
+        citation_count: int,
+        latency_ms: float,
+        stream: bool,
+    ) -> None:
+        safe_log(
+            _logger,
+            logging.INFO,
+            "Completed RAG chat request",
+            event=ObservabilityEvent.CHAT_REQUEST_SUCCESS,
+            request_id=request_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            abstained=abstained,
+            user_pinned=user_pinned,
+            citation_count=citation_count,
+            latency_ms=latency_ms,
+            stream=stream,
+        )
+
     async def answer(
         self,
         *,
@@ -246,14 +286,11 @@ class RAGChatService:
     ) -> ChatResponse:
         """Execute non-streaming grounded RAG chat and update session memory."""
         start_time = time.perf_counter()
-        safe_log(
-            _logger,
-            logging.INFO,
-            "Starting RAG chat request",
-            event=ObservabilityEvent.CHAT_REQUEST_START,
+        self._log_chat_start(
             request_id=request_id,
             tenant_id=tenant_id,
             session_id=session_id,
+            stream=False,
         )
 
         session_state = await self.memory_manager.get_context(tenant_id, session_id)
@@ -281,6 +318,16 @@ class RAGChatService:
                 answer_text=abstention_msg,
             )
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            self._log_chat_success(
+                request_id=request_id,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                abstained=True,
+                user_pinned=False,
+                citation_count=0,
+                latency_ms=latency_ms,
+                stream=False,
+            )
             is_compacted = updated_state.compacted_count > prev_compactions
             return ChatResponse(
                 request_id=request_id,
@@ -333,11 +380,7 @@ class RAGChatService:
             pin_reason=pin_reason,
         )
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
-        safe_log(
-            _logger,
-            logging.INFO,
-            "Completed RAG chat request",
-            event=ObservabilityEvent.CHAT_REQUEST_SUCCESS,
+        self._log_chat_success(
             request_id=request_id,
             tenant_id=tenant_id,
             session_id=session_id,
@@ -345,6 +388,7 @@ class RAGChatService:
             user_pinned=user_pinned,
             citation_count=len(citations),
             latency_ms=latency_ms,
+            stream=False,
         )
         is_compacted = updated_state.compacted_count > prev_compactions
         return ChatResponse(
@@ -376,6 +420,12 @@ class RAGChatService:
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream SSE event dicts ('token', 'citation', 'done', 'error') for a chat turn."""
         start_time = time.perf_counter()
+        self._log_chat_start(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            stream=True,
+        )
         try:
             session_state = await self.memory_manager.get_context(tenant_id, session_id)
             prev_compactions = session_state.compacted_count
@@ -403,6 +453,16 @@ class RAGChatService:
                 )
                 yield {"event": "token", "data": {"delta": abstention_msg}}
                 latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                self._log_chat_success(
+                    request_id=request_id,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    abstained=True,
+                    user_pinned=False,
+                    citation_count=0,
+                    latency_ms=latency_ms,
+                    stream=True,
+                )
                 is_compacted = updated_state.compacted_count > prev_compactions
                 done_payload = ChatResponse(
                     request_id=request_id,
@@ -486,6 +546,16 @@ class RAGChatService:
                 answer_text=cleaned_answer,
             )
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            self._log_chat_success(
+                request_id=request_id,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                abstained=abstained,
+                user_pinned=False,
+                citation_count=len(citations),
+                latency_ms=latency_ms,
+                stream=True,
+            )
             is_compacted = updated_state.compacted_count > prev_compactions
             done_payload = ChatResponse(
                 request_id=request_id,

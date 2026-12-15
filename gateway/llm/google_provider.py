@@ -132,6 +132,7 @@ class GoogleLLMProvider:
             temperature if temperature is not None else settings.llm_temperature
         )
         self.pricing_calculator = pricing_calculator or PricingCalculator()
+        self.last_stream_usage: LLMUsage | None = None
 
     @property
     def provider_name(self) -> str:
@@ -233,6 +234,8 @@ class GoogleLLMProvider:
             max_tokens=max_tokens,
         )
 
+        self.last_stream_usage = None
+        last_chunk_usage: LLMUsage | None = None
         try:
             stream_obj = self.client.aio.models.generate_content_stream(
                 model=target_model,
@@ -245,9 +248,19 @@ class GoogleLLMProvider:
                 stream_iter = stream_obj
 
             async for chunk in stream_iter:
+                if getattr(chunk, "usage_metadata", None) is not None:
+                    last_chunk_usage = _extract_usage(chunk)
                 text = _extract_response_text(chunk)
                 if text:
                     yield text
+
+            if last_chunk_usage is not None:
+                last_chunk_usage.cost_usd = self.pricing_calculator.calculate_cost(
+                    target_model,
+                    last_chunk_usage.prompt_tokens,
+                    last_chunk_usage.completion_tokens,
+                )
+                self.last_stream_usage = last_chunk_usage
         except LLMProviderError:
             raise
         except Exception as err:

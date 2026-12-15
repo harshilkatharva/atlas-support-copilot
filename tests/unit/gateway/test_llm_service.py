@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +16,7 @@ from gateway.llm.google_provider import GoogleLLMProvider
 from gateway.llm.manager import LLMProviderManager, LLMService
 from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
 from gateway.llm.protocol import LLMProvider
+from gateway.observability import ObservabilityEvent
 from gateway.resilience import RetryPolicy
 
 
@@ -363,5 +365,82 @@ async def test_google_llm_provider_and_manager_response_schema_parsing_and_cost(
 
         with pytest.raises(LLMValidationError):
             await manager.complete(msgs, response_schema=_StructuredAnswer)
+    finally:
+        reset_settings()
+
+
+async def test_google_llm_provider_and_manager_stream_usage_cost_and_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """GoogleLLMProvider.stream and LLMProviderManager.stream capture usage_metadata, compute cost, and log."""
+
+    class _StreamUsageModelsAPI:
+        async def generate_content_stream(
+            self,
+            *,
+            model: str,
+            contents: Any,
+            config: Any = None,
+        ) -> AsyncIterator[Any]:
+            del model, contents, config
+
+            async def _gen() -> AsyncIterator[Any]:
+                yield SimpleNamespace(text="Acme ", usage_metadata=None)
+                yield SimpleNamespace(
+                    text="refund is 14 days.",
+                    usage_metadata=SimpleNamespace(
+                        prompt_token_count=120,
+                        candidates_token_count=30,
+                        total_token_count=150,
+                    ),
+                )
+
+            return _gen()
+
+    fake_client: Any = SimpleNamespace(aio=SimpleNamespace(models=_StreamUsageModelsAPI()))
+    monkeypatch.setenv("CHAT_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    reset_settings()
+    try:
+        provider = GoogleLLMProvider(client=fake_client)
+        manager = LLMProviderManager(
+            provider=provider,
+            retry_policy=RetryPolicy(
+                max_retries=0, initial_backoff=0.0, max_backoff=0.0, jitter=False
+            ),
+        )
+        msgs = [ChatMessage(role="user", content="What is the refund window?")]
+
+        chunks: list[str] = []
+        with caplog.at_level(logging.INFO):
+            async for delta in manager.stream(msgs):
+                chunks.append(delta)
+
+        assert "".join(chunks) == "Acme refund is 14 days."
+        assert provider.last_stream_usage is not None
+        assert provider.last_stream_usage.prompt_tokens == 120
+        assert provider.last_stream_usage.completion_tokens == 30
+        assert provider.last_stream_usage.total_tokens == 150
+        assert provider.last_stream_usage.cost_usd > 0.0
+
+        assert manager.last_stream_usage is not None
+        assert manager.last_stream_usage.prompt_tokens == 120
+        assert manager.last_stream_usage.completion_tokens == 30
+        assert manager.last_stream_usage.total_tokens == 150
+        assert manager.last_stream_usage.cost_usd > 0.0
+
+        stream_event = ObservabilityEvent.LLM_STREAM_SUCCESS
+        matching = [
+            rec
+            for rec in caplog.records
+            if getattr(rec, "event", None) in {stream_event, getattr(stream_event, "value", None)}
+        ]
+        assert len(matching) == 1
+        rec = matching[0]
+        assert getattr(rec, "prompt_tokens", None) == 120
+        assert getattr(rec, "completion_tokens", None) == 30
+        assert getattr(rec, "total_tokens", None) == 150
+        assert getattr(rec, "cost_usd", 0.0) > 0.0
     finally:
         reset_settings()

@@ -12,8 +12,10 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from core.config import get_settings
 from gateway.exceptions import MemoryValidationError, TenantIsolationError
 from gateway.llm import LLMProviderManager
+from gateway.observability import configure_logging, install_health_log_filter
 from ingest.pipeline import IngestionPipeline
 from memory.manager import SessionMemoryManager
 from memory.protocol import SessionStoreProtocol
@@ -100,6 +102,8 @@ def create_app(
         fastapi_app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
 
     _register_middleware_and_handlers(fastapi_app)
+    configure_logging(level=get_settings().log_level)
+    install_health_log_filter()
     for router in (system_router, ingest_router, chat_router, sessions_router):
         fastapi_app.include_router(router)
 

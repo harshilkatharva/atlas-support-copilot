@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import re
+import sys
+import weakref
+from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 DEFAULT_SECRET_PATTERNS: list[re.Pattern[str]] = [
@@ -156,6 +161,36 @@ def redact_data(data: Any, patterns: list[re.Pattern[str]] | None = None) -> Any
     return data
 
 
+_STANDARD_LOG_ATTRS = frozenset(
+    {
+        "args",
+        "asctime",
+        "color_message",
+        "created",
+        "exc_info",
+        "exc_text",
+        "filename",
+        "funcName",
+        "levelname",
+        "levelno",
+        "lineno",
+        "message",
+        "module",
+        "msecs",
+        "msg",
+        "name",
+        "pathname",
+        "process",
+        "processName",
+        "relativeCreated",
+        "stack_info",
+        "taskName",
+        "thread",
+        "threadName",
+    }
+)
+
+
 class RedactingFilter(logging.Filter):
     """Logging filter that scrubs secrets from log messages and extra fields."""
 
@@ -174,33 +209,28 @@ class RedactingFilter(logging.Filter):
         elif isinstance(record.args, tuple):
             record.args = tuple(redact_data(arg, self.patterns) for arg in record.args)
 
-        standard_attrs = {
-            "name",
-            "msg",
-            "args",
-            "levelname",
-            "levelno",
-            "pathname",
-            "filename",
-            "module",
-            "exc_info",
-            "exc_text",
-            "stack_info",
-            "lineno",
-            "funcName",
-            "created",
-            "msecs",
-            "relativeCreated",
-            "thread",
-            "threadName",
-            "processName",
-            "process",
-            "taskName",
-        }
         for attr, val in list(record.__dict__.items()):
-            if attr not in standard_attrs and not attr.startswith("_"):
+            if attr not in _STANDARD_LOG_ATTRS and not attr.startswith("_"):
                 setattr(record, attr, redact_data(val, self.patterns))
         return True
+
+
+class JsonLogFormatter(logging.Formatter):
+    """Formats Atlas log records as single-line redacted JSON objects."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": redact_string(record.getMessage()),
+        }
+        for attr, val in record.__dict__.items():
+            if attr not in _STANDARD_LOG_ATTRS and not attr.startswith("_"):
+                payload[attr] = REDACTED_SUBSTITUTE if is_sensitive_key(attr) else redact_data(val)
+        if record.exc_info:
+            payload["exc_info"] = redact_string(self.formatException(record.exc_info))
+        return json.dumps(payload, default=str)
 
 
 def get_logger(name: str = "atlas") -> logging.Logger:
@@ -231,12 +261,100 @@ def safe_log(
             logger.log(level, clean_message, exc_info=exc_info)
 
 
+_HEALTH_PATH_RE = re.compile(
+    r'"(?:GET|HEAD)\s+/(?:healthz|readyz)(?:\?[^"]*)?\s+HTTP/[^"]+"\s+(\d{3})'
+)
+
+
+class HealthCheckAccessFilter(logging.Filter):
+    """Suppress 200 OK /healthz and /readyz access logs while keeping non-200 probe errors."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            path = str(args[2]).split("?", 1)[0]
+            if path in {"/healthz", "/readyz"}:
+                try:
+                    return int(str(args[4])) != 200
+                except (TypeError, ValueError):
+                    return True
+            return True
+
+        msg = record.getMessage()
+        match = _HEALTH_PATH_RE.search(msg)
+        if match:
+            return match.group(1) != "200"
+        return True
+
+
+def install_health_log_filter(logger_name: str = "uvicorn.access") -> None:
+    """Idempotently attach HealthCheckAccessFilter to the uvicorn access logger."""
+    access_logger = logging.getLogger(logger_name)
+    if not any(isinstance(f, HealthCheckAccessFilter) for f in access_logger.filters):
+        access_logger.addFilter(HealthCheckAccessFilter())
+
+
+_MANAGED_HANDLERS: weakref.WeakSet[logging.Handler] = weakref.WeakSet()
+
+
+def configure_logging(
+    level: str = "INFO",
+    *,
+    log_file: Path | str | None = None,
+    json_format: bool = True,
+    stream: Any = None,
+) -> logging.Logger:
+    """Configure structured stdout (and optional file) logging for the `atlas` logger."""
+    base_logger = logging.getLogger("atlas")
+    resolved_level = getattr(logging, str(level or "INFO").strip().upper(), None)
+    if not isinstance(resolved_level, int):
+        resolved_level = logging.INFO
+    base_logger.setLevel(resolved_level)
+
+    for handler in list(base_logger.handlers):
+        if isinstance(handler, logging.NullHandler) or handler in _MANAGED_HANDLERS:
+            base_logger.removeHandler(handler)
+            _MANAGED_HANDLERS.discard(handler)
+            with contextlib.suppress(Exception):
+                handler.close()
+
+    formatter: logging.Formatter = (
+        JsonLogFormatter()
+        if json_format
+        else logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    )
+    redactor = RedactingFilter()
+
+    stream_handler = logging.StreamHandler(stream or sys.stdout)
+    stream_handler.setLevel(resolved_level)
+    stream_handler.setFormatter(formatter)
+    stream_handler.addFilter(redactor)
+    _MANAGED_HANDLERS.add(stream_handler)
+    base_logger.addHandler(stream_handler)
+
+    if log_file is not None:
+        log_path = Path(log_file)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+        file_handler.setLevel(resolved_level)
+        file_handler.setFormatter(formatter)
+        file_handler.addFilter(redactor)
+        _MANAGED_HANDLERS.add(file_handler)
+        base_logger.addHandler(file_handler)
+
+    return base_logger
+
+
 __all__ = [
     "DEFAULT_SECRET_PATTERNS",
     "REDACTED_SUBSTITUTE",
+    "HealthCheckAccessFilter",
+    "JsonLogFormatter",
     "ObservabilityEvent",
     "RedactingFilter",
+    "configure_logging",
     "get_logger",
+    "install_health_log_filter",
     "is_sensitive_key",
     "redact_data",
     "redact_string",

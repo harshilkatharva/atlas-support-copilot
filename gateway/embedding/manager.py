@@ -15,6 +15,7 @@ from gateway.exceptions import (
     EmbeddingTimeoutError,
 )
 from gateway.observability import ObservabilityEvent, get_logger, safe_log
+from gateway.pricing import PricingCalculator
 from gateway.resilience import RetryPolicy, execute_with_retry
 
 from .google_provider import GoogleEmbeddingProvider
@@ -42,6 +43,7 @@ class EmbeddingProviderManager:
         batch_size: int | None = None,
         retry_policy: RetryPolicy | None = None,
         cache_maxsize: int | None = None,
+        pricing_calculator: PricingCalculator | None = None,
     ) -> None:
         settings = get_settings()
         self.model: str = str(model or settings.embedding_model)
@@ -101,6 +103,8 @@ class EmbeddingProviderManager:
         self.cache_hits: int = 0
         self.cache_misses: int = 0
         self.total_usage: dict[str, int] = {"prompt_tokens": 0, "total_tokens": 0}
+        self.pricing_calculator = pricing_calculator or PricingCalculator()
+        self.total_cost_usd: float = 0.0
 
     def _init_default_providers(self) -> dict[str, EmbeddingProvider]:
         """Initialize configured default hosted embedding providers."""
@@ -187,6 +191,8 @@ class EmbeddingProviderManager:
 
         deadline = time.monotonic() + self.retry_policy.timeout_seconds
         vectors: list[list[float]] = []
+        request_prompt_tokens = 0
+        request_total_tokens = 0
 
         try:
             for start_idx in range(0, len(texts), effective_batch_size):
@@ -243,8 +249,19 @@ class EmbeddingProviderManager:
 
                 provider_usage = getattr(active_provider, "last_usage", None)
                 if isinstance(provider_usage, dict):
-                    self.total_usage["prompt_tokens"] += int(provider_usage.get("prompt_tokens", 0))
-                    self.total_usage["total_tokens"] += int(provider_usage.get("total_tokens", 0))
+                    batch_prompt = int(provider_usage.get("prompt_tokens", 0))
+                    batch_total = int(provider_usage.get("total_tokens", batch_prompt))
+                    request_prompt_tokens += batch_prompt
+                    request_total_tokens += batch_total
+                    self.total_usage["prompt_tokens"] += batch_prompt
+                    self.total_usage["total_tokens"] += batch_total
+
+            request_cost_usd = self.pricing_calculator.calculate_cost(
+                self.model,
+                prompt_tokens=request_prompt_tokens,
+                completion_tokens=0,
+            )
+            self.total_cost_usd = round(self.total_cost_usd + request_cost_usd, 8)
 
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
             safe_log(
@@ -255,6 +272,9 @@ class EmbeddingProviderManager:
                 provider=active_provider.provider_name,
                 model=self.model,
                 total_inputs=len(texts),
+                prompt_tokens=request_prompt_tokens,
+                total_tokens=request_total_tokens,
+                cost_usd=request_cost_usd,
                 latency_ms=latency_ms,
             )
             return vectors

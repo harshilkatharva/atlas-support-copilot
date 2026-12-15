@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -20,10 +22,39 @@ from mock_api.models import (
 )
 from mock_api.store import MockDataStore
 
+_HEALTH_LOG_RE = re.compile(r'"(?:GET|HEAD)\s+/healthz(?:\?[^"]*)?\s+HTTP/[^"]+"\s+(\d{3})')
+
+
+class _HealthCheckAccessFilter(logging.Filter):
+    """Suppress 200 OK /healthz access logs while keeping failures/non-200 statuses."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            path = str(args[2]).split("?", 1)[0]
+            if path == "/healthz":
+                try:
+                    return int(str(args[4])) != 200
+                except (TypeError, ValueError):
+                    return True
+            return True
+
+        match = _HEALTH_LOG_RE.search(record.getMessage())
+        if match:
+            return match.group(1) != "200"
+        return True
+
+
+def _install_health_log_filter() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _HealthCheckAccessFilter) for f in access_logger.filters):
+        access_logger.addFilter(_HealthCheckAccessFilter())
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize mock data store on application startup."""
+    _install_health_log_filter()
     app.state.store = MockDataStore()
     yield
 

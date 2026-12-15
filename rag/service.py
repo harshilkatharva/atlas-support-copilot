@@ -12,12 +12,12 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from app.memory.manager import SessionMemoryManager
-from app.memory.models import SessionState
 from app.schemas import ChatResponse, Citation
 from core.config import get_settings
 from gateway.llm import ChatMessage, LLMProviderManager
 from gateway.observability import ObservabilityEvent, get_logger, safe_log
+from memory.manager import SessionMemoryManager
+from memory.models import SessionState
 from prompts import PromptTemplateManager
 from retrieval.models import RetrievalQuery, RetrievalResponse, RetrievalResult
 from retrieval.sanitizer import format_untrusted_source_block

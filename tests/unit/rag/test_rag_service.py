@@ -7,11 +7,11 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from app.memory.in_memory_store import InMemorySessionStore
-from app.memory.manager import SessionMemoryManager
 from app.schemas import ChatResponse
 from gateway.llm.manager import LLMProviderManager
 from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
+from memory.in_memory_store import InMemorySessionStore
+from memory.manager import SessionMemoryManager
 from rag.models import GroundedAnswerOutput
 from rag.service import RAGChatService
 from retrieval.models import DocumentChunk, RetrievalResult

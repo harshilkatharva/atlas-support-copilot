@@ -1,4 +1,4 @@
-"""Blind specification tests for app.memory (C4 session isolation & C6 bounded compaction)."""
+"""Blind specification tests for memory (C4 session isolation & C6 bounded compaction)."""
 
 from __future__ import annotations
 
@@ -11,19 +11,19 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from app.memory.in_memory_store import InMemorySessionStore
-from app.memory.manager import SessionMemoryManager
-from app.memory.models import MemoryMessage, SessionState
-from app.memory.postgres_store import SESSION_SCHEMA_SQL, PostgresSessionStore
-from app.memory.token_counter import (
-    HeuristicTokenCounter,
-    TiktokenCounter,
-    get_default_token_counter,
-)
 from core.config import get_settings
 from gateway.exceptions import AtlasError, TenantIsolationError
 from gateway.llm.manager import LLMProviderManager
 from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
+from memory.in_memory_store import InMemorySessionStore
+from memory.manager import SessionMemoryManager
+from memory.models import MemoryMessage, SessionState
+from memory.postgres_store import SESSION_SCHEMA_SQL, PostgresSessionStore
+from memory.token_counter import (
+    HeuristicTokenCounter,
+    TiktokenCounter,
+    get_default_token_counter,
+)
 
 
 class _DummyRecordingProvider:

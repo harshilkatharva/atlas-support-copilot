@@ -16,7 +16,7 @@ from .models import MemoryMessage, SessionState
 from .protocol import SessionStoreProtocol
 from .token_counter import TokenCounter, get_default_token_counter
 
-_logger = get_logger("atlas.app.memory")
+_logger = get_logger("atlas.memory")
 
 
 def _extractive_summary(existing_summary: str, dropped_messages: list[MemoryMessage]) -> str:

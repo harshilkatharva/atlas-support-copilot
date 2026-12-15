@@ -1,0 +1,520 @@
+"""Grounded RAG chat orchestration with versioned prompts, XML isolation, and pinning."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import re
+import time
+from collections.abc import AsyncIterator
+from typing import Any, Literal
+
+from pydantic import ValidationError
+
+from app.memory.manager import SessionMemoryManager
+from app.memory.models import SessionState
+from app.schemas import ChatResponse, Citation
+from core.config import get_settings
+from gateway.llm import ChatMessage, LLMProviderManager
+from gateway.observability import ObservabilityEvent, get_logger, safe_log
+from prompts import PromptTemplateManager
+from retrieval.models import RetrievalQuery, RetrievalResponse, RetrievalResult
+from retrieval.sanitizer import format_untrusted_source_block
+from retrieval.service import RetrievalService
+
+from .models import GroundedAnswerOutput
+
+_logger = get_logger("atlas.rag.service")
+
+_INSUFFICIENT_PREFIX_RE = re.compile(r"^\s*INSUFFICIENT_CONTEXT\s*:?\s*", re.IGNORECASE)
+_CITATIONS_MARKER = "<citations_json>"
+_CITATIONS_TRAILER_RE = re.compile(
+    r"\s*<citations_json>(.*?)</citations_json>\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_CITATIONS_OPEN_RE = re.compile(r"\s*<citations_json>.*$", re.IGNORECASE | re.DOTALL)
+
+
+def _split_clean_stream_text(pending: str) -> tuple[str, str, bool]:
+    """Emit safe answer text before a trailing <citations_json> metadata block."""
+    lowered = pending.lower()
+    idx = lowered.find(_CITATIONS_MARKER)
+    if idx != -1:
+        return pending[:idx].rstrip("\r\n"), pending[idx:], True
+
+    max_prefix = min(len(pending), len(_CITATIONS_MARKER) - 1)
+    for size in range(max_prefix, 0, -1):
+        if lowered.endswith(_CITATIONS_MARKER[:size]):
+            return pending[:-size], pending[-size:], False
+
+    return pending, "", False
+
+
+def _extract_stream_citations_trailer(raw_text: str) -> tuple[str, list[str]]:
+    """Strip any trailing <citations_json>...</citations_json> block and return cited_chunk_ids."""
+    cited_chunk_ids: list[str] = []
+    match = _CITATIONS_TRAILER_RE.search(raw_text)
+    if match is not None:
+        raw_json = match.group(1).strip()
+        try:
+            payload = json.loads(raw_json)
+            if isinstance(payload, dict):
+                raw_ids = payload.get("cited_chunk_ids")
+                if isinstance(raw_ids, list):
+                    cited_chunk_ids = [str(item).strip() for item in raw_ids if str(item).strip()]
+        except (ValueError, TypeError):
+            cited_chunk_ids = []
+        clean_text = _CITATIONS_TRAILER_RE.sub("", raw_text).strip()
+        return clean_text, cited_chunk_ids
+
+    clean_text = _CITATIONS_OPEN_RE.sub("", raw_text).strip()
+    return clean_text, cited_chunk_ids
+
+
+def _detect_insufficient_prefix(raw_answer: str) -> tuple[str, bool]:
+    """Detect explicit INSUFFICIENT_CONTEXT: prefix in plain-text streaming or fallback outputs."""
+    stripped = raw_answer.strip()
+    if _INSUFFICIENT_PREFIX_RE.match(stripped):
+        cleaned = _INSUFFICIENT_PREFIX_RE.sub("", stripped, count=1).strip()
+        if not cleaned:
+            cleaned = (
+                "The tenant knowledge base does not contain sufficient information "
+                "to answer this question."
+            )
+        return cleaned, True
+    return stripped, False
+
+
+def _build_grounded_citations(
+    answer_text: str,
+    retrieved: list[RetrievalResult],
+    cited_chunk_ids: list[str] | None = None,
+    *,
+    allow_fallback: bool = True,
+) -> list[Citation]:
+    if not retrieved:
+        return []
+
+    cleaned_ids = [cid.strip() for cid in (cited_chunk_ids or []) if cid and cid.strip()]
+    selected: list[RetrievalResult]
+    if cleaned_ids:
+        by_chunk_id = {item.chunk_id: item for item in retrieved if item.chunk_id}
+        selected = [by_chunk_id[cid] for cid in cleaned_ids if cid in by_chunk_id]
+    elif allow_fallback:
+        lowered_answer = answer_text.lower()
+        matched: list[RetrievalResult] = [
+            item for item in retrieved if item.doc_id and item.doc_id.lower() in lowered_answer
+        ]
+        selected = matched if matched else retrieved[:3]
+    else:
+        return []
+
+    citations: list[Citation] = []
+    seen_keys: set[str | tuple[str, str, str]] = set()
+    for item in selected:
+        dedupe_key: str | tuple[str, str, str] = (
+            item.chunk_id if item.chunk_id else (item.doc_id, item.section, item.version)
+        )
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        citations.append(
+            Citation(
+                doc_id=item.doc_id,
+                section=item.section,
+                version=item.version,
+                chunk_id=item.chunk_id,
+                source_path=item.source_path,
+                score=item.score,
+            )
+        )
+    return citations
+
+
+def _parse_structured_output(
+    parsed: Any,
+    raw_content: str,
+) -> GroundedAnswerOutput:
+    if isinstance(parsed, GroundedAnswerOutput):
+        return parsed.model_copy(update={"answer": parsed.answer.strip()})
+
+    stripped = raw_content.strip()
+    if stripped.startswith("{"):
+        try:
+            loaded = GroundedAnswerOutput.model_validate_json(stripped)
+            return loaded.model_copy(update={"answer": loaded.answer.strip()})
+        except (ValidationError, ValueError):
+            pass
+
+    cleaned_text, abstained = _detect_insufficient_prefix(raw_content)
+    return GroundedAnswerOutput(
+        answer=cleaned_text,
+        sufficient_context=not abstained,
+        pin_user_message=False,
+        pin_reason="",
+    )
+
+
+class RAGChatService:
+    """Coordinates tenant-isolated retrieval, versioned prompts, memory, and grounded answers."""
+
+    def __init__(
+        self,
+        retrieval_service: RetrievalService,
+        llm_service: LLMProviderManager,
+        memory_manager: SessionMemoryManager,
+        *,
+        prompt_manager: PromptTemplateManager | None = None,
+        min_relevance_score: float | None = None,
+    ) -> None:
+        settings = get_settings()
+        self.retrieval_service = retrieval_service
+        self.llm_service = llm_service
+        self.memory_manager = memory_manager
+        self.prompt_manager = prompt_manager or PromptTemplateManager()
+        self.min_relevance_score = (
+            min_relevance_score
+            if min_relevance_score is not None
+            else settings.rag_min_relevance_score
+        )
+
+    def _has_supporting_context(self, retrieval_resp: RetrievalResponse) -> bool:
+        if not retrieval_resp.results:
+            return False
+        if self.min_relevance_score <= 0.0:
+            return True
+        return any(item.score >= self.min_relevance_score for item in retrieval_resp.results)
+
+    def _build_messages(
+        self,
+        *,
+        tenant_id: str,
+        query: str,
+        session_state: SessionState,
+        retrieved: list[RetrievalResult],
+        structured_output: bool = True,
+    ) -> list[ChatMessage]:
+        context_blocks = "\n\n".join(format_untrusted_source_block(item) for item in retrieved)
+        sys_prompt, user_prompt = self.prompt_manager.render_rag_chat_prompts(
+            tenant_id=tenant_id,
+            query=query,
+            context=context_blocks,
+            session_summary=session_state.summary,
+            structured_output=structured_output,
+        )
+        messages: list[ChatMessage] = [ChatMessage(role="system", content=sys_prompt)]
+        for turn in session_state.messages:
+            if turn.role in {"user", "assistant"}:
+                messages.append(
+                    ChatMessage(role=turn.role, content=turn.content, pinned=turn.pinned)
+                )
+        messages.append(ChatMessage(role="user", content=user_prompt))
+        return messages
+
+    async def _persist_turn(
+        self,
+        *,
+        tenant_id: str,
+        session_id: str,
+        query: str,
+        answer_text: str,
+        user_pinned: bool = False,
+        pin_reason: str = "",
+    ) -> SessionState:
+        params = inspect.signature(self.memory_manager.add_turn).parameters
+        kwargs: dict[str, Any] = {
+            "user_query": query,
+            "assistant_answer": answer_text,
+        }
+        if "user_pinned" in params:
+            kwargs["user_pinned"] = user_pinned
+        if "user_metadata" in params and user_pinned and pin_reason:
+            kwargs["user_metadata"] = {"pin_reason": pin_reason}
+        return await self.memory_manager.add_turn(tenant_id, session_id, **kwargs)
+
+    async def answer(
+        self,
+        *,
+        tenant_id: str,
+        session_id: str,
+        query: str,
+        request_id: str = "",
+        top_k: int = 5,
+        search_mode: Literal["dense", "sparse", "hybrid"] = "hybrid",
+        include_superseded: bool = False,
+    ) -> ChatResponse:
+        """Execute non-streaming grounded RAG chat and update session memory."""
+        start_time = time.perf_counter()
+        safe_log(
+            _logger,
+            logging.INFO,
+            "Starting RAG chat request",
+            event=ObservabilityEvent.CHAT_REQUEST_START,
+            request_id=request_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+        )
+
+        session_state = await self.memory_manager.get_context(tenant_id, session_id)
+        prev_compactions = session_state.compacted_count
+
+        retrieval_resp = await self.retrieval_service.search(
+            RetrievalQuery(
+                tenant_id=tenant_id,
+                query=query,
+                top_k=top_k,
+                search_mode=search_mode,
+                include_superseded=include_superseded,
+            )
+        )
+
+        if not self._has_supporting_context(retrieval_resp):
+            abstention_msg = (
+                f"The {tenant_id} knowledge base does not contain sufficient information "
+                "to answer this question."
+            )
+            updated_state = await self._persist_turn(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                query=query,
+                answer_text=abstention_msg,
+            )
+            latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            is_compacted = updated_state.compacted_count > prev_compactions
+            return ChatResponse(
+                request_id=request_id,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                answer=abstention_msg,
+                citations=[],
+                abstained=True,
+                session_summary=updated_state.summary,
+                compacted=is_compacted,
+                session_compacted=is_compacted,
+                degraded_to_sparse=retrieval_resp.degraded_to_sparse,
+                latency_ms=latency_ms,
+            )
+
+        messages = self._build_messages(
+            tenant_id=tenant_id,
+            query=query,
+            session_state=session_state,
+            retrieved=retrieval_resp.results,
+            structured_output=True,
+        )
+        complete_params = inspect.signature(self.llm_service.complete).parameters
+        if "response_schema" in complete_params:
+            llm_resp = await self.llm_service.complete(
+                messages,
+                response_schema=GroundedAnswerOutput,
+            )
+        else:
+            llm_resp = await self.llm_service.complete(messages)
+
+        structured = _parse_structured_output(getattr(llm_resp, "parsed", None), llm_resp.content)
+        abstained = not structured.sufficient_context
+        cleaned_answer = structured.answer
+        user_pinned = bool(structured.pin_user_message)
+        pin_reason = structured.pin_reason.strip() if user_pinned else ""
+        citations = _build_grounded_citations(
+            cleaned_answer,
+            retrieval_resp.results,
+            cited_chunk_ids=structured.cited_chunk_ids,
+            allow_fallback=not abstained,
+        )
+
+        updated_state = await self._persist_turn(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            query=query,
+            answer_text=cleaned_answer,
+            user_pinned=user_pinned,
+            pin_reason=pin_reason,
+        )
+        latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        safe_log(
+            _logger,
+            logging.INFO,
+            "Completed RAG chat request",
+            event=ObservabilityEvent.CHAT_REQUEST_SUCCESS,
+            request_id=request_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            abstained=abstained,
+            user_pinned=user_pinned,
+            citation_count=len(citations),
+            latency_ms=latency_ms,
+        )
+        is_compacted = updated_state.compacted_count > prev_compactions
+        return ChatResponse(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            answer=cleaned_answer,
+            citations=citations,
+            abstained=abstained,
+            session_summary=updated_state.summary,
+            compacted=is_compacted,
+            session_compacted=is_compacted,
+            degraded_to_sparse=retrieval_resp.degraded_to_sparse,
+            user_pinned=user_pinned,
+            pin_reason=pin_reason,
+            latency_ms=latency_ms,
+        )
+
+    async def stream_answer(
+        self,
+        *,
+        tenant_id: str,
+        session_id: str,
+        query: str,
+        request_id: str = "",
+        top_k: int = 5,
+        search_mode: Literal["dense", "sparse", "hybrid"] = "hybrid",
+        include_superseded: bool = False,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream SSE event dicts ('token', 'citation', 'done', 'error') for a chat turn."""
+        start_time = time.perf_counter()
+        try:
+            session_state = await self.memory_manager.get_context(tenant_id, session_id)
+            prev_compactions = session_state.compacted_count
+
+            retrieval_resp = await self.retrieval_service.search(
+                RetrievalQuery(
+                    tenant_id=tenant_id,
+                    query=query,
+                    top_k=top_k,
+                    search_mode=search_mode,
+                    include_superseded=include_superseded,
+                )
+            )
+
+            if not self._has_supporting_context(retrieval_resp):
+                abstention_msg = (
+                    f"The {tenant_id} knowledge base does not contain sufficient information "
+                    "to answer this question."
+                )
+                updated_state = await self._persist_turn(
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    query=query,
+                    answer_text=abstention_msg,
+                )
+                yield {"event": "token", "data": {"delta": abstention_msg}}
+                latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                is_compacted = updated_state.compacted_count > prev_compactions
+                done_payload = ChatResponse(
+                    request_id=request_id,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    answer=abstention_msg,
+                    citations=[],
+                    abstained=True,
+                    session_summary=updated_state.summary,
+                    compacted=is_compacted,
+                    session_compacted=is_compacted,
+                    degraded_to_sparse=retrieval_resp.degraded_to_sparse,
+                    latency_ms=latency_ms,
+                )
+                yield {"event": "done", "data": done_payload.model_dump(mode="json")}
+                return
+
+            messages = self._build_messages(
+                tenant_id=tenant_id,
+                query=query,
+                session_state=session_state,
+                retrieved=retrieval_resp.results,
+                structured_output=False,
+            )
+
+            raw_parts: list[str] = []
+            prefix_buffer = ""
+            prefix_flushed = False
+            pending_stream = ""
+            in_citations_trailer = False
+            marker_lower = "insufficient_context:"
+            async for delta in self.llm_service.stream(messages):
+                raw_parts.append(delta)
+                if in_citations_trailer:
+                    continue
+
+                if not prefix_flushed:
+                    prefix_buffer += delta
+                    candidate = prefix_buffer.lstrip().lower()
+                    if marker_lower.startswith(candidate) and len(candidate) < len(marker_lower):
+                        continue
+                    cleaned_prefix = _INSUFFICIENT_PREFIX_RE.sub("", prefix_buffer, count=1)
+                    prefix_flushed = True
+                    pending_stream += cleaned_prefix
+                else:
+                    pending_stream += delta
+
+                safe_emit, pending_stream, in_citations_trailer = _split_clean_stream_text(
+                    pending_stream
+                )
+                if safe_emit:
+                    yield {"event": "token", "data": {"delta": safe_emit}}
+
+            if not prefix_flushed and prefix_buffer:
+                cleaned_prefix = _INSUFFICIENT_PREFIX_RE.sub("", prefix_buffer, count=1)
+                pending_stream += cleaned_prefix
+
+            if not in_citations_trailer and pending_stream:
+                safe_emit, pending_stream, _ = _split_clean_stream_text(pending_stream)
+                if not safe_emit and pending_stream and not pending_stream.lower().startswith("<c"):
+                    safe_emit = pending_stream
+                elif safe_emit and pending_stream:
+                    safe_emit += pending_stream
+                if safe_emit:
+                    yield {"event": "token", "data": {"delta": safe_emit}}
+
+            full_raw = "".join(raw_parts)
+            stripped_answer, streamed_cited_chunk_ids = _extract_stream_citations_trailer(full_raw)
+            cleaned_answer, abstained = _detect_insufficient_prefix(stripped_answer)
+            citations = _build_grounded_citations(
+                cleaned_answer,
+                retrieval_resp.results,
+                cited_chunk_ids=streamed_cited_chunk_ids,
+                allow_fallback=not abstained,
+            )
+
+            updated_state = await self._persist_turn(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                query=query,
+                answer_text=cleaned_answer,
+            )
+            latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            is_compacted = updated_state.compacted_count > prev_compactions
+            done_payload = ChatResponse(
+                request_id=request_id,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                answer=cleaned_answer,
+                citations=citations,
+                abstained=abstained,
+                session_summary=updated_state.summary,
+                compacted=is_compacted,
+                session_compacted=is_compacted,
+                degraded_to_sparse=retrieval_resp.degraded_to_sparse,
+                latency_ms=latency_ms,
+            )
+            yield {"event": "done", "data": done_payload.model_dump(mode="json")}
+        except Exception as err:
+            safe_log(
+                _logger,
+                logging.ERROR,
+                f"Streaming RAG chat failed: {err}",
+                event=ObservabilityEvent.CHAT_REQUEST_FAILED,
+                request_id=request_id,
+                tenant_id=tenant_id,
+                session_id=session_id,
+            )
+            yield {
+                "event": "error",
+                "data": {"message": str(err), "request_id": request_id},
+            }
+
+
+__all__ = ["RAGChatService"]

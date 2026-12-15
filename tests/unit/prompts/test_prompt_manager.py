@@ -7,6 +7,7 @@ from pathlib import Path
 
 import jinja2
 import pytest
+
 from prompts.manager import PromptTemplateManager
 
 
@@ -27,6 +28,7 @@ def test_prompt_manager_loads_repo_v1_metadata_and_renders_builtin_templates() -
     assert isinstance(rag_sys, str) and rag_sys.strip()
     assert isinstance(rag_user, str) and rag_user.strip()
     assert "acme" in rag_sys.lower() or "acme" in rag_user.lower()
+    assert "cited_chunk_ids" in rag_sys or "citations_json" in rag_sys
     assert "14 calendar days" in rag_user
     assert "What is Acme's active refund window?" in rag_user
 

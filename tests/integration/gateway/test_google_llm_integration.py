@@ -133,6 +133,7 @@ async def test_llm_service_manager_live_structured_schema_and_cost() -> None:
     assert resp.parsed.answer.strip()
     assert "100" in resp.parsed.answer
     assert resp.parsed.sufficient_context is True
+    assert isinstance(resp.parsed.cited_chunk_ids, list)
     assert resp.usage.total_tokens > 0
     assert resp.usage.cost_usd > 0.0
 

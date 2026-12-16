@@ -1,0 +1,118 @@
+"""Pydantic v2 state, plan, trace, and result models for the Atlas agent runtime (A2-A4, A7)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from app.schemas import Citation
+from retrieval.models import RetrievalResult
+
+
+class PlanStep(BaseModel):
+    """Single planned action inside an inspectable ExecutionPlan."""
+
+    step_id: int = Field(ge=1)
+    action: Literal["retrieve_kb", "call_mcp_tool", "request_approval", "synthesize"]
+    rationale: str = ""
+    tool_name: str | None = None
+    tool_args: dict[str, Any] = Field(default_factory=dict)
+    kb_query: str | None = None
+
+
+class ExecutionPlan(BaseModel):
+    """Inspectable multi-step plan generated and logged prior to step execution (A3)."""
+
+    intent: Literal["kb_only", "tool_lookup", "refund_workflow", "out_of_scope"]
+    reasoning: str = ""
+    steps: list[PlanStep] = Field(default_factory=list)
+
+
+class AgentStepTrace(BaseModel):
+    """Audit record for a single state-machine step execution."""
+
+    step_number: int = Field(ge=0)
+    state: Literal["PLAN", "ACT", "APPROVAL_GATE", "SYNTHESIZE", "CAP_EXCEEDED", "ERROR"]
+    action: str
+    detail: str = ""
+    tool_name: str | None = None
+    tool_args: dict[str, Any] | None = None
+    tokens_used: int = 0
+    latency_ms: float = 0.0
+    success: bool = True
+
+
+class PendingApprovalAction(BaseModel):
+    """Pending state-changing tool call awaiting human reviewer approval (A4)."""
+
+    approval_id: str | None = None
+    tool_name: Literal["draft_refund"] = "draft_refund"
+    tool_args: dict[str, Any]
+    review_status: Literal["pending_human_review"] = "pending_human_review"
+    resume_endpoint: str | None = None
+
+
+class AgentState(BaseModel):
+    """Mutable working state carried across steps of a single agent run."""
+
+    request_id: str
+    tenant_id: str
+    session_id: str
+    query: str
+    plan: ExecutionPlan | None = None
+    step_count: int = 0
+    tokens_used: int = 0
+    cost_usd: float = 0.0
+    retrieved_results: list[RetrievalResult] = Field(default_factory=list)
+    tool_outputs: list[dict[str, Any]] = Field(default_factory=list)
+    traces: list[AgentStepTrace] = Field(default_factory=list)
+    pending_action: PendingApprovalAction | None = None
+    degraded_to_sparse: bool = False
+    validation_failed: bool = False
+    status: Literal[
+        "running",
+        "completed",
+        "awaiting_approval",
+        "cap_exceeded",
+        "abstained",
+        "failed",
+    ] = "running"
+    cap_exceeded_reason: Literal["steps", "tokens", "wall_clock"] | None = None
+
+
+class AgentRunResult(BaseModel):
+    """Final structured output returned by AgentRuntime.run."""
+
+    request_id: str
+    tenant_id: str
+    session_id: str
+    answer: str
+    citations: list[Citation] = Field(default_factory=list)
+    abstained: bool = False
+    status: Literal["completed", "awaiting_approval", "cap_exceeded", "abstained", "failed"] = (
+        "completed"
+    )
+    cap_exceeded_reason: Literal["steps", "tokens", "wall_clock"] | None = None
+    plan: ExecutionPlan | None = None
+    pending_action: PendingApprovalAction | None = None
+    traces: list[AgentStepTrace] = Field(default_factory=list)
+    step_count: int = 0
+    tokens_used: int = 0
+    cost_usd: float = 0.0
+    latency_ms: float = 0.0
+    degraded_to_sparse: bool = False
+    user_pinned: bool = False
+    pin_reason: str = ""
+    session_summary: str = ""
+    compacted: bool = False
+
+
+__all__ = [
+    "AgentRunResult",
+    "AgentState",
+    "AgentStepTrace",
+    "ExecutionPlan",
+    "PendingApprovalAction",
+    "PlanStep",
+]

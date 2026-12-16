@@ -86,13 +86,14 @@ def _detect_insufficient_prefix(raw_answer: str) -> tuple[str, bool]:
     return stripped, False
 
 
-def _build_grounded_citations(
+def build_grounded_citations(
     answer_text: str,
     retrieved: list[RetrievalResult],
     cited_chunk_ids: list[str] | None = None,
     *,
     allow_fallback: bool = True,
 ) -> list[Citation]:
+    """Resolve and deduplicate Citation objects matching cited chunk IDs or retrieved context."""
     if not retrieved:
         return []
 
@@ -132,10 +133,14 @@ def _build_grounded_citations(
     return citations
 
 
-def _parse_structured_output(
+_build_grounded_citations = build_grounded_citations
+
+
+def parse_structured_output(
     parsed: Any,
     raw_content: str,
 ) -> GroundedAnswerOutput:
+    """Parse structured GroundedAnswerOutput or fall back to abstention prefix detection."""
     if isinstance(parsed, GroundedAnswerOutput):
         return parsed.model_copy(update={"answer": parsed.answer.strip()})
 
@@ -154,6 +159,9 @@ def _parse_structured_output(
         pin_user_message=False,
         pin_reason="",
     )
+
+
+_parse_structured_output = parse_structured_output
 
 
 class RAGChatService:

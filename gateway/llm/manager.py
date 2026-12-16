@@ -216,11 +216,16 @@ class LLMProviderManager:
             return response
         except Exception as err:
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            error_event = (
+                ObservabilityEvent.LLM_TIMEOUT
+                if isinstance(err, LLMTimeoutError)
+                else ObservabilityEvent.LLM_REQUEST_FAILED
+            )
             safe_log(
                 _logger,
                 logging.ERROR,
                 f"LLM completion request failed: {err}",
-                event=ObservabilityEvent.LLM_REQUEST_FAILED,
+                event=error_event,
                 provider=active_provider.provider_name,
                 model=target_model,
                 latency_ms=latency_ms,

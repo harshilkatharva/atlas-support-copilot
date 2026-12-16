@@ -103,6 +103,7 @@ class ObservabilityEvent(StrEnum):
     LLM_STREAM_START = "llm_stream_start"
     LLM_STREAM_SUCCESS = "llm_stream_success"
     LLM_STREAM_FAILED = "llm_stream_failed"
+    LLM_TIMEOUT = "llm_timeout"
 
     # Memory & Chat events
     MEMORY_COMPACTION_START = "memory_compaction_start"
@@ -111,6 +112,22 @@ class ObservabilityEvent(StrEnum):
     CHAT_REQUEST_START = "chat_request_start"
     CHAT_REQUEST_SUCCESS = "chat_request_success"
     CHAT_REQUEST_FAILED = "chat_request_failed"
+
+    # MCP events
+    MCP_DISCOVERY = "mcp_discovery"
+    MCP_TOOL_CALL_START = "mcp_tool_call_start"
+    MCP_TOOL_CALL_SUCCESS = "mcp_tool_call_success"
+    MCP_TOOL_CALL_FAILED = "mcp_tool_call_failed"
+    MCP_TOOL_TIMEOUT = "mcp_tool_timeout"
+
+    # Agent events
+    AGENT_PLAN_CREATED = "agent_plan_created"
+    AGENT_STEP_START = "agent_step_start"
+    AGENT_STEP_COMPLETE = "agent_step_complete"
+    AGENT_APPROVAL_GATE = "agent_approval_gate"
+    AGENT_CAP_EXCEEDED = "agent_cap_exceeded"
+    AGENT_TIMEOUT = "agent_timeout"
+    AGENT_RUN_COMPLETE = "agent_run_complete"
 
 
 def is_sensitive_key(key: str) -> bool:

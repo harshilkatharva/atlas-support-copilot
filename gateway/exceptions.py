@@ -170,7 +170,52 @@ class MemoryValidationError(MemoryError):
         super().__init__(message, retryable=False)
 
 
+class ToolError(AtlasError):
+    """Base exception for MCP tool validation and execution errors."""
+
+
+class ToolValidationError(ToolError):
+    """Raised when tool names or Pydantic v2 tool arguments fail validation."""
+
+    def __init__(self, message: str = "Invalid tool arguments.") -> None:
+        super().__init__(message, retryable=False)
+
+
+class ToolExecutionError(ToolError):
+    """Raised when an MCP tool or mock backend call fails."""
+
+    def __init__(
+        self,
+        message: str = "Tool execution failed.",
+        *,
+        tool_name: str = "",
+        status_code: int | None = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message, retryable=retryable)
+        self.tool_name = tool_name
+        self.status_code = status_code
+
+
+class AgentError(AtlasError):
+    """Base exception for agent planning and runtime orchestration errors."""
+
+
+class AgentCapExceededError(AgentError):
+    """Raised when an agent execution exceeds a configured hard cap."""
+
+    def __init__(
+        self,
+        cap_type: str,
+        message: str | None = None,
+    ) -> None:
+        super().__init__(message or f"Agent {cap_type} cap exceeded.", retryable=False)
+        self.cap_type = cap_type
+
+
 __all__ = [
+    "AgentCapExceededError",
+    "AgentError",
     "AtlasError",
     "EmbeddingDimensionError",
     "EmbeddingError",
@@ -187,5 +232,8 @@ __all__ = [
     "RetrievalError",
     "RetrievalTimeoutError",
     "TenantIsolationError",
+    "ToolError",
+    "ToolExecutionError",
+    "ToolValidationError",
     "VectorStoreError",
 ]

@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.2
     rag_min_relevance_score: float = 0.0
 
+    # --- Agent Caps & MCP Tools ---
+    max_agent_steps: int = 6
+    max_tokens_per_request: int = 12000
+    max_wall_clock_seconds: float = 30.0
+    max_reflection_revisions: int = 2
+    mcp_timeout_seconds: float = 10.0
+
     # --- Session Memory Bounds & Prompts ---
     session_max_messages: int = 20
     session_max_tokens: int = 5000

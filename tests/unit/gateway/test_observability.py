@@ -14,6 +14,7 @@ from core.config import get_settings, reset_settings
 from gateway.observability import (
     HealthCheckAccessFilter,
     JsonLogFormatter,
+    ObservabilityEvent,
     configure_logging,
     install_health_log_filter,
 )
@@ -257,3 +258,10 @@ def test_ingest_cli_accepts_log_level_and_log_file_flags(
         atlas_logger.filters[:] = original_filters
         atlas_logger.setLevel(original_level)
         atlas_logger.propagate = original_propagate
+
+
+def test_observability_event_exposes_timeout_events() -> None:
+    """ObservabilityEvent defines agent_timeout, mcp_tool_timeout, and llm_timeout."""
+    assert ObservabilityEvent.AGENT_TIMEOUT.value == "agent_timeout"
+    assert ObservabilityEvent.MCP_TOOL_TIMEOUT.value == "mcp_tool_timeout"
+    assert ObservabilityEvent.LLM_TIMEOUT.value == "llm_timeout"

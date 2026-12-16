@@ -1,0 +1,13 @@
+{% if session_summary %}
+Earlier session summary:
+{{ session_summary }}
+
+{% endif %}
+Retrieved knowledge base context:
+{{ context_blocks if context_blocks else "(none)" }}
+
+Verified MCP tool outputs:
+{{ tool_outputs_text if tool_outputs_text else "(none)" }}
+
+Customer request:
+{{ query }}

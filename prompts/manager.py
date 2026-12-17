@@ -135,6 +135,29 @@ class PromptTemplateManager:
         )
         return system_content, user_content
 
+    @staticmethod
+    def _normalize_tools(available_tools: list[Any]) -> list[dict[str, str]]:
+        normalized: list[dict[str, str]] = []
+        for tool in available_tools:
+            if isinstance(tool, dict):
+                normalized.append(
+                    {
+                        "name": str(tool.get("name", "")),
+                        "description": str(tool.get("description", "")),
+                        "input_schema": json.dumps(tool.get("input_schema", {}), sort_keys=True),
+                    }
+                )
+            else:
+                schema = getattr(tool, "input_schema", {})
+                normalized.append(
+                    {
+                        "name": str(getattr(tool, "name", "")),
+                        "description": str(getattr(tool, "description", "")),
+                        "input_schema": json.dumps(schema, sort_keys=True),
+                    }
+                )
+        return normalized
+
     def render_agent_planner_prompts(
         self,
         *,
@@ -145,26 +168,7 @@ class PromptTemplateManager:
         version: str | None = None,
     ) -> tuple[str, str]:
         """Render and return `(system_prompt, user_prompt)` for inspectable agent planning."""
-        normalized_tools: list[dict[str, Any]] = []
-        for tool in available_tools:
-            if isinstance(tool, dict):
-                normalized_tools.append(
-                    {
-                        "name": str(tool.get("name", "")),
-                        "description": str(tool.get("description", "")),
-                        "input_schema": json.dumps(tool.get("input_schema", {}), sort_keys=True),
-                    }
-                )
-            else:
-                schema = getattr(tool, "input_schema", {})
-                normalized_tools.append(
-                    {
-                        "name": str(getattr(tool, "name", "")),
-                        "description": str(getattr(tool, "description", "")),
-                        "input_schema": json.dumps(schema, sort_keys=True),
-                    }
-                )
-
+        normalized_tools = self._normalize_tools(available_tools)
         system_content = self.render_template(
             "agent_planner/system.jinja2",
             version=version,
@@ -180,6 +184,35 @@ class PromptTemplateManager:
         )
         return system_content, user_content
 
+    def render_agent_refiner_prompts(
+        self,
+        *,
+        tenant_id: str,
+        query: str,
+        context_blocks: str = "",
+        tool_outputs_text: str = "",
+        available_tools: list[Any] | None = None,
+        session_summary: str = "",
+        version: str | None = None,
+    ) -> tuple[str, str]:
+        """Render and return `(system_prompt, user_prompt)` for observation-driven step refinement."""
+        normalized_tools = self._normalize_tools(available_tools or [])
+        system_content = self.render_template(
+            "agent_refiner/system.jinja2",
+            version=version,
+            tenant_id=tenant_id,
+            available_tools=normalized_tools,
+        )
+        user_content = self.render_template(
+            "agent_refiner/user.jinja2",
+            version=version,
+            query=query,
+            context_blocks=context_blocks,
+            tool_outputs_text=tool_outputs_text,
+            session_summary=session_summary.strip(),
+        )
+        return system_content, user_content
+
     def render_agent_synthesizer_prompts(
         self,
         *,
@@ -188,6 +221,7 @@ class PromptTemplateManager:
         context_blocks: str = "",
         tool_outputs_text: str = "",
         session_summary: str = "",
+        cap_reached_note: str = "",
         version: str | None = None,
     ) -> tuple[str, str]:
         """Render and return `(system_prompt, user_prompt)` for final agent answer synthesis."""
@@ -203,6 +237,7 @@ class PromptTemplateManager:
             context_blocks=context_blocks,
             tool_outputs_text=tool_outputs_text,
             session_summary=session_summary.strip(),
+            cap_reached_note=cap_reached_note.strip(),
         )
         return system_content, user_content
 

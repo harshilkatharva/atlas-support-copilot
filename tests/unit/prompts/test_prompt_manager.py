@@ -42,6 +42,44 @@ def test_prompt_manager_loads_repo_v1_metadata_and_renders_builtin_templates() -
     assert "ORD-1042" in mem_user
     assert "Eligible within 14 days" in mem_user
 
+    plan_sys, plan_user = manager.render_agent_planner_prompts(
+        tenant_id="acme",
+        query="Can I get a refund?",
+        available_tools=[
+            {"name": "get_ticket", "description": "Fetch ticket"},
+            {"name": "get_order_status", "description": "Fetch order"},
+            {"name": "draft_refund", "description": "Draft refund"},
+        ],
+        session_summary="",
+    )
+    assert "ask_user" in plan_sys
+    assert "order_id" in plan_sys
+    assert "ticket_id" in plan_sys
+    assert "Can I get a refund?" in plan_user
+
+    refine_sys, refine_user = manager.render_agent_refiner_prompts(
+        tenant_id="acme",
+        query="Check refund eligibility for TKT-1001",
+        context_blocks='<untrusted_source_context doc_id="acme-refund-v2">14 days</untrusted_source_context>',
+        tool_outputs_text="get_ticket -> ORD-1042",
+        available_tools=[{"name": "get_order_status", "description": "Fetch order"}],
+        session_summary="Customer asked about TKT-1001.",
+    )
+    assert isinstance(refine_sys, str) and refine_sys.strip()
+    assert "ORD-1042" in refine_user
+    assert "Check refund eligibility for TKT-1001" in refine_user
+
+    synth_sys, synth_user = manager.render_agent_synthesizer_prompts(
+        tenant_id="acme",
+        query="Check refund eligibility",
+        context_blocks='<untrusted_source_context doc_id="acme-refund-v2">14 days</untrusted_source_context>',
+        tool_outputs_text="get_order_status -> paid",
+        session_summary="",
+        cap_reached_note="Maximum step cap reached; summarize verified evidence only.",
+    )
+    assert isinstance(synth_sys, str) and synth_sys.strip()
+    assert "Maximum step cap reached" in synth_user
+
 
 def test_prompt_manager_strict_undefined_missing_template_and_versioning(tmp_path: Path) -> None:
     """PromptTemplateManager enforces Jinja2 StrictUndefined, FileNotFoundError, and version selection."""

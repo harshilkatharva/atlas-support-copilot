@@ -1,40 +1,30 @@
-"""Plain Python asyncio bounded agent runtime (`PLAN -> ACT -> APPROVAL_GATE -> SYNTHESIZE`)."""
+"""Thin async state-machine orchestrator composing planner, guards, executor, refiner, and synthesizer."""
 
 from __future__ import annotations
 
-import inspect
-import json
 import logging
 import time
 from typing import Any, Literal
 
-from agent.models import (
-    AgentRunResult,
-    AgentState,
-    AgentStepTrace,
-    PendingApprovalAction,
-    PlanStep,
-)
+from agent.executor import StepExecutor
+from agent.guards import ExecutionBudgetGuard
+from agent.models import AgentRunResult, AgentState, AgentStepTrace, ExecutionPlan, PlanStep
 from agent.planner import AgentPlanner
+from agent.refiner import ObservationRefiner
+from agent.synthesizer import AnswerSynthesizer
 from app.schemas import Citation
-from core.config import get_settings
-from gateway.exceptions import ToolExecutionError, ToolValidationError
-from gateway.llm.models import ChatMessage
 from gateway.observability import ObservabilityEvent, get_logger, safe_log
 from mcp_server.client import MCPToolClient
-from mcp_server.schemas import STATE_CHANGING_TOOLS, validate_tool_arguments
 from memory.models import SessionState
 from prompts.manager import PromptTemplateManager
-from rag.models import GroundedAnswerOutput
-from rag.service import build_grounded_citations, parse_structured_output
-from retrieval.models import RetrievalQuery, RetrievalResult
-from retrieval.sanitizer import format_untrusted_source_block, sanitize_chunk_text
 
 _logger = get_logger("atlas.agent.runtime")
+_REFINABLE_INTENTS = frozenset({"tool_lookup", "refund_workflow"})
+_READ_PHASE_ACTIONS = frozenset({"retrieve_kb", "call_mcp_tool", "ask_user"})
 
 
 class AgentRuntime:
-    """Bounded async state machine orchestrating KB retrieval, MCP tools, and approval gates."""
+    """Orchestrates `PLAN -> ACT -> REFINE -> APPROVAL_GATE -> SYNTHESIZE` via SOLID collaborators."""
 
     def __init__(
         self,
@@ -48,95 +38,197 @@ class AgentRuntime:
         max_steps: int | None = None,
         max_tokens_per_request: int | None = None,
         max_wall_clock_seconds: float | None = None,
+        budget_guard: ExecutionBudgetGuard | None = None,
+        step_executor: StepExecutor | None = None,
+        refiner: ObservationRefiner | None = None,
+        synthesizer: AnswerSynthesizer | None = None,
     ) -> None:
-        settings = get_settings()
         self.prompt_manager = prompt_manager or PromptTemplateManager()
-        self.planner = planner or AgentPlanner(
-            llm_service=llm_service,
-            prompt_manager=self.prompt_manager,
-        )
         self.retrieval_service = retrieval_service
         self.mcp_client = mcp_client
         self.llm_service = llm_service
         self.memory_manager = memory_manager
-        self.max_steps = settings.max_agent_steps if max_steps is None else max_steps
-        self.max_tokens_per_request = (
-            settings.max_tokens_per_request
-            if max_tokens_per_request is None
-            else max_tokens_per_request
+
+        self.budget_guard = budget_guard or ExecutionBudgetGuard(
+            max_steps=max_steps,
+            max_tokens_per_request=max_tokens_per_request,
+            max_wall_clock_seconds=max_wall_clock_seconds,
         )
-        self.max_wall_clock_seconds = (
-            settings.max_wall_clock_seconds
-            if max_wall_clock_seconds is None
-            else max_wall_clock_seconds
+        self.max_steps = self.budget_guard.max_steps
+        self.max_tokens_per_request = self.budget_guard.max_tokens_per_request
+        self.max_wall_clock_seconds = self.budget_guard.max_wall_clock_seconds
+
+        self.planner = planner or AgentPlanner(
+            llm_service=llm_service,
+            prompt_manager=self.prompt_manager,
+        )
+        self.step_executor = step_executor or StepExecutor(
+            retrieval_service=retrieval_service,
+            mcp_client=mcp_client,
+        )
+        self.refiner = refiner or ObservationRefiner(
+            llm_service=llm_service,
+            step_executor=self.step_executor,
+            budget_guard=self.budget_guard,
+            prompt_manager=self.prompt_manager,
+        )
+        self.synthesizer = synthesizer or AnswerSynthesizer(
+            llm_service=llm_service,
+            memory_manager=memory_manager,
+            prompt_manager=self.prompt_manager,
         )
 
-    def _check_cap(
-        self,
+    @staticmethod
+    def _should_refine(state: AgentState, plan: ExecutionPlan) -> bool:
+        return (
+            plan.intent in _REFINABLE_INTENTS
+            and not state.validation_failed
+            and state.status != "awaiting_approval"
+        )
+
+    @staticmethod
+    def _resolve_final_status(
         state: AgentState,
-        run_start: float,
-    ) -> Literal["steps", "tokens", "wall_clock"] | None:
-        if state.tokens_used >= self.max_tokens_per_request:
-            return "tokens"
-        if (time.perf_counter() - run_start) >= self.max_wall_clock_seconds:
-            return "wall_clock"
-        if state.step_count >= self.max_steps:
-            return "steps"
-        return None
+        *,
+        abstained: bool,
+    ) -> tuple[
+        Literal[
+            "completed",
+            "awaiting_approval",
+            "awaiting_user_input",
+            "cap_exceeded",
+            "abstained",
+            "failed",
+        ],
+        bool,
+    ]:
+        if state.status == "awaiting_approval" and state.pending_action is not None:
+            return "awaiting_approval", False
+        if state.validation_failed and abstained:
+            return "failed", abstained
+        if abstained:
+            return "abstained", abstained
+        return "completed", abstained
 
-    def _finish_cap_exceeded(
+    async def _finish_cap_exceeded(
         self,
         state: AgentState,
         reason: Literal["steps", "tokens", "wall_clock"],
         run_start: float,
         *,
-        session_summary: str = "",
-        compacted: bool = False,
+        session_state: SessionState | None,
+        record: bool = True,
     ) -> AgentRunResult:
-        state.status = "cap_exceeded"
-        state.cap_exceeded_reason = reason
-        state.traces.append(
-            AgentStepTrace(
-                step_number=state.step_count + 1,
-                state="CAP_EXCEEDED",
-                action="halt",
-                detail=f"Execution stopped because {reason} cap was reached.",
-                tokens_used=state.tokens_used,
-                success=False,
+        if record:
+            self.budget_guard.record_cap_exceeded(state, reason, run_start)
+
+        session_summary = session_state.summary if session_state is not None else ""
+        compacted = False
+        answer = f"Execution stopped early because the per-request {reason} safety cap was reached."
+        citations: list[Citation] = []
+        abstained = False
+        user_pinned = False
+        pin_reason = ""
+
+        if self.budget_guard.can_partial_synthesize(state, reason, run_start):
+            cap_note = (
+                f"Execution reached the maximum step cap ({self.budget_guard.max_steps} steps) before "
+                "all checks completed. Answer honestly based ONLY on the retrieved evidence "
+                "and tool outputs already gathered, and clearly note what remains unverified."
             )
-        )
-        latency_ms = round((time.perf_counter() - run_start) * 1000, 2)
-        cap_event = (
-            ObservabilityEvent.AGENT_TIMEOUT
-            if reason == "wall_clock"
-            else ObservabilityEvent.AGENT_CAP_EXCEEDED
-        )
-        safe_log(
-            _logger,
-            logging.WARNING,
-            f"Agent execution halted due to {reason} cap.",
-            event=cap_event,
+            parsed_output, citations = await self.synthesizer.synthesize(
+                state,
+                session_state=session_state,
+                cap_reached_note=cap_note,
+                count_step=False,
+            )
+            answer = parsed_output.answer
+            abstained = not parsed_output.sufficient_context
+            user_pinned = parsed_output.pin_user_message
+            pin_reason = parsed_output.pin_reason
+            session_summary, compacted = await self.synthesizer.persist_turn(
+                tenant_id=state.tenant_id,
+                session_id=state.session_id,
+                query=state.query,
+                answer_text=answer,
+                parsed=parsed_output,
+            )
+
+        return AgentRunResult(
             request_id=state.request_id,
             tenant_id=state.tenant_id,
             session_id=state.session_id,
-            cap_type=reason,
+            answer=answer,
+            citations=citations,
+            abstained=abstained,
+            status="cap_exceeded",
+            cap_exceeded_reason=reason,
+            plan=state.plan,
+            pending_action=state.pending_action,
+            traces=state.traces,
             step_count=state.step_count,
             tokens_used=state.tokens_used,
+            cost_usd=round(state.cost_usd, 8),
+            latency_ms=round((time.monotonic() - run_start) * 1000, 2),
+            degraded_to_sparse=state.degraded_to_sparse,
+            user_pinned=user_pinned,
+            pin_reason=pin_reason,
+            session_summary=session_summary,
+            compacted=compacted,
+        )
+
+    async def _finish_ask_user(
+        self,
+        state: AgentState,
+        question: str,
+        run_start: float,
+    ) -> AgentRunResult:
+        clean_question = question.strip() or (
+            "Please share your Order ID or Ticket ID so I can check your request."
+        )
+        state.step_count += 1
+        state.status = "awaiting_user_input"
+        state.traces.append(
+            AgentStepTrace(
+                step_number=state.step_count,
+                state="ASK_USER",
+                action="ask_user",
+                detail=clean_question,
+                success=True,
+            )
+        )
+        session_summary, compacted = await self.synthesizer.persist_turn(
+            tenant_id=state.tenant_id,
+            session_id=state.session_id,
+            query=state.query,
+            answer_text=clean_question,
+            parsed=None,
+        )
+        latency_ms = round((time.monotonic() - run_start) * 1000, 2)
+        safe_log(
+            _logger,
+            logging.INFO,
+            "Paused agent run awaiting user input",
+            event=ObservabilityEvent.AGENT_RUN_COMPLETE,
+            request_id=state.request_id,
+            tenant_id=state.tenant_id,
+            session_id=state.session_id,
+            status="awaiting_user_input",
+            step_count=state.step_count,
+            tokens_used=state.tokens_used,
+            cost_usd=round(state.cost_usd, 8),
             latency_ms=latency_ms,
         )
         return AgentRunResult(
             request_id=state.request_id,
             tenant_id=state.tenant_id,
             session_id=state.session_id,
-            answer=(
-                f"Execution stopped early because the per-request {reason} safety cap was reached."
-            ),
+            answer=clean_question,
             citations=[],
             abstained=False,
-            status="cap_exceeded",
-            cap_exceeded_reason=reason,
+            status="awaiting_user_input",
             plan=state.plan,
-            pending_action=state.pending_action,
+            pending_action=None,
             traces=state.traces,
             step_count=state.step_count,
             tokens_used=state.tokens_used,
@@ -147,265 +239,186 @@ class AgentRuntime:
             compacted=compacted,
         )
 
-    async def _execute_retrieve_kb(
+    async def _execute_planned_reads(
         self,
         state: AgentState,
-        step: PlanStep,
+        batches: list[list[PlanStep]],
         *,
+        session_state: SessionState | None,
+        run_start: float,
         top_k: int,
         search_mode: Literal["dense", "sparse", "hybrid"],
         include_superseded: bool,
-    ) -> None:
-        step_start = time.perf_counter()
-        kb_query = (step.kb_query or state.query).strip()
-        resp = await self.retrieval_service.search(
-            RetrievalQuery(
-                tenant_id=state.tenant_id,
-                query=kb_query,
+    ) -> AgentRunResult | None:
+        for batch in batches:
+            lead = batch[0]
+            if lead.action == "ask_user":
+                return await self._finish_ask_user(
+                    state,
+                    lead.question or lead.rationale,
+                    run_start,
+                )
+
+            cap_reason = self.budget_guard.check_cap(state, run_start, pending_steps=len(batch))
+            if cap_reason is not None:
+                return await self._finish_cap_exceeded(
+                    state,
+                    cap_reason,
+                    run_start,
+                    session_state=session_state,
+                )
+
+            linked_orders = await self.step_executor.execute_batch(
+                state,
+                batch,
                 top_k=top_k,
                 search_mode=search_mode,
                 include_superseded=include_superseded,
             )
+            for order_id in linked_orders:
+                if order_id in state.fetched_order_ids:
+                    continue
+                hyd_cap = self.budget_guard.check_cap(state, run_start, pending_steps=1)
+                if hyd_cap is not None:
+                    return await self._finish_cap_exceeded(
+                        state,
+                        hyd_cap,
+                        run_start,
+                        session_state=session_state,
+                    )
+                await self.step_executor.auto_hydrate_order(state, order_id)
+        return None
+
+    async def _run_refine_phase(
+        self,
+        state: AgentState,
+        *,
+        available_tools: list[Any],
+        session_state: SessionState | None,
+        run_start: float,
+        top_k: int,
+        search_mode: Literal["dense", "sparse", "hybrid"],
+        include_superseded: bool,
+    ) -> AgentRunResult | None:
+        outcome = await self.refiner.refine(
+            state,
+            available_tools=available_tools,
+            session_state=session_state,
+            run_start=run_start,
+            top_k=top_k,
+            search_mode=search_mode,
+            include_superseded=include_superseded,
         )
-        state.degraded_to_sparse = state.degraded_to_sparse or resp.degraded_to_sparse
-
-        seen_ids = {item.chunk_id for item in state.retrieved_results if item.chunk_id}
-        for item in resp.results:
-            if not item.chunk_id or item.chunk_id not in seen_ids:
-                state.retrieved_results.append(item)
-                if item.chunk_id:
-                    seen_ids.add(item.chunk_id)
-
-        state.step_count += 1
-        latency_ms = round((time.perf_counter() - step_start) * 1000, 2)
-        state.traces.append(
-            AgentStepTrace(
-                step_number=state.step_count,
-                state="ACT",
-                action="retrieve_kb",
-                detail=f"Retrieved {len(resp.results)} chunks for query='{kb_query}'.",
-                latency_ms=latency_ms,
-                success=True,
+        if outcome.status == "ask_user":
+            return await self._finish_ask_user(state, outcome.question, run_start)
+        if outcome.status == "cap_exceeded":
+            return await self._finish_cap_exceeded(
+                state,
+                outcome.cap_reason or "steps",
+                run_start,
+                session_state=session_state,
+                record=False,
             )
-        )
+        return None
 
-    async def _execute_tool_step(self, state: AgentState, step: PlanStep) -> None:
-        step_start = time.perf_counter()
-        tool_name = step.tool_name or ""
-        try:
-            validated = validate_tool_arguments(
-                tool_name,
-                step.tool_args,
-                expected_tenant_id=state.tenant_id,
-            )
-        except ToolValidationError as err:
-            state.step_count += 1
-            state.validation_failed = True
-            state.traces.append(
-                AgentStepTrace(
-                    step_number=state.step_count,
-                    state="ERROR",
-                    action=step.action,
-                    tool_name=tool_name or None,
-                    tool_args=dict(step.tool_args),
-                    detail=f"Tool argument validation rejected: {err.message}",
-                    latency_ms=round((time.perf_counter() - step_start) * 1000, 2),
-                    success=False,
+    async def _execute_planned_approvals(
+        self,
+        state: AgentState,
+        approval_batches: list[list[PlanStep]],
+        *,
+        session_state: SessionState | None,
+        run_start: float,
+        top_k: int,
+        search_mode: Literal["dense", "sparse", "hybrid"],
+        include_superseded: bool,
+    ) -> AgentRunResult | None:
+        for batch in approval_batches:
+            if state.status == "awaiting_approval":
+                return None
+            cap_reason = self.budget_guard.check_cap(state, run_start, pending_steps=len(batch))
+            if cap_reason is not None:
+                return await self._finish_cap_exceeded(
+                    state,
+                    cap_reason,
+                    run_start,
+                    session_state=session_state,
                 )
+            await self.step_executor.execute_batch(
+                state,
+                batch,
+                top_k=top_k,
+                search_mode=search_mode,
+                include_superseded=include_superseded,
             )
-            state.tool_outputs.append(
-                {
-                    "tool_name": tool_name,
-                    "ok": False,
-                    "error": err.message,
-                }
-            )
-            return
+        return None
 
-        clean_args = validated.model_dump()
-        if step.action == "request_approval" or tool_name in STATE_CHANGING_TOOLS:
-            state.step_count += 1
-            state.status = "awaiting_approval"
-            state.pending_action = PendingApprovalAction(
-                tool_name="draft_refund",
-                tool_args=clean_args,
-                review_status="pending_human_review",
-            )
-            latency_ms = round((time.perf_counter() - step_start) * 1000, 2)
-            state.traces.append(
-                AgentStepTrace(
-                    step_number=state.step_count,
-                    state="APPROVAL_GATE",
-                    action="request_approval",
-                    tool_name="draft_refund",
-                    tool_args=clean_args,
-                    detail="Paused prior to state-changing draft_refund pending human approval.",
-                    latency_ms=latency_ms,
-                    success=True,
-                )
-            )
-            safe_log(
-                _logger,
-                logging.INFO,
-                "Paused agent run at APPROVAL_GATE for draft_refund",
-                event=ObservabilityEvent.AGENT_APPROVAL_GATE,
-                request_id=state.request_id,
-                tenant_id=state.tenant_id,
-                session_id=state.session_id,
-                order_id=clean_args.get("order_id"),
-                amount_usd=clean_args.get("amount_usd"),
-            )
-            return
-
-        try:
-            call_result = await self.mcp_client.call_tool(
-                tool_name,
-                clean_args,
-                expected_tenant_id=state.tenant_id,
-            )
-        except ToolExecutionError as err:
-            state.step_count += 1
-            latency_ms = round((time.perf_counter() - step_start) * 1000, 2)
-            state.traces.append(
-                AgentStepTrace(
-                    step_number=state.step_count,
-                    state="ERROR",
-                    action="call_mcp_tool",
-                    tool_name=tool_name,
-                    tool_args=clean_args,
-                    detail=err.message,
-                    latency_ms=latency_ms,
-                    success=False,
-                )
-            )
-            state.tool_outputs.append(
-                {
-                    "tool_name": tool_name,
-                    "ok": False,
-                    "status_code": err.status_code,
-                    "error": err.message,
-                }
-            )
-            return
-
-        state.step_count += 1
-        state.traces.append(
-            AgentStepTrace(
-                step_number=state.step_count,
-                state="ACT",
-                action="call_mcp_tool",
-                tool_name=tool_name,
-                tool_args=clean_args,
-                detail=f"Executed {tool_name} successfully.",
-                latency_ms=call_result.latency_ms,
-                success=True,
-            )
-        )
-        state.tool_outputs.append(
-            {
-                "tool_name": tool_name,
-                "ok": True,
-                "data": call_result.data,
-            }
-        )
-
-    def _format_tool_outputs(self, tool_outputs: list[dict[str, Any]]) -> str:
-        blocks: list[str] = []
-        for entry in tool_outputs:
-            tool_name = str(entry.get("tool_name", "unknown"))
-            serialized = json.dumps(entry, sort_keys=True)
-            sanitized, _ = sanitize_chunk_text(serialized)
-            blocks.append(
-                f'<untrusted_tool_output tool="{tool_name}">\n{sanitized}\n</untrusted_tool_output>'
-            )
-        return "\n\n".join(blocks)
-
-    async def _synthesize(
+    async def _synthesize_and_finalize(
         self,
         state: AgentState,
         *,
         session_state: SessionState | None,
-        step_latency_ms_start: float,
-    ) -> tuple[GroundedAnswerOutput, list[Citation]]:
-        retrieved_for_synth: list[RetrievalResult] = (
-            []
-            if (state.plan is not None and state.plan.intent == "out_of_scope")
-            else state.retrieved_results
-        )
-        context_blocks = "\n\n".join(
-            format_untrusted_source_block(item) for item in retrieved_for_synth
-        )
-        tool_outputs_text = self._format_tool_outputs(state.tool_outputs)
-        session_summary = session_state.summary if session_state is not None else ""
-
-        sys_prompt, user_prompt = self.prompt_manager.render_agent_synthesizer_prompts(
-            tenant_id=state.tenant_id,
-            query=state.query,
-            context_blocks=context_blocks,
-            tool_outputs_text=tool_outputs_text,
-            session_summary=session_summary,
-        )
-        messages: list[ChatMessage] = [ChatMessage(role="system", content=sys_prompt)]
-        if session_state is not None:
-            for turn in session_state.messages:
-                if turn.role in {"user", "assistant"}:
-                    messages.append(
-                        ChatMessage(role=turn.role, content=turn.content, pinned=turn.pinned)
-                    )
-        messages.append(ChatMessage(role="user", content=user_prompt))
-
-        llm_resp = await self.llm_service.complete(
-            messages,
-            response_schema=GroundedAnswerOutput,
-        )
-        state.tokens_used += llm_resp.usage.total_tokens
-        state.cost_usd += llm_resp.usage.cost_usd
-
-        parsed = parse_structured_output(llm_resp.parsed, llm_resp.content)
-        abstained = not parsed.sufficient_context
-        citations = build_grounded_citations(
-            parsed.answer,
-            retrieved_for_synth,
-            parsed.cited_chunk_ids,
-            allow_fallback=not abstained,
-        )
-
-        state.step_count += 1
-        state.traces.append(
-            AgentStepTrace(
-                step_number=state.step_count,
-                state="SYNTHESIZE",
-                action="synthesize",
-                detail="Generated grounded response from retrieved KB and tool outputs.",
-                tokens_used=llm_resp.usage.total_tokens,
-                latency_ms=round((time.perf_counter() - step_latency_ms_start) * 1000, 2),
-                success=True,
+        run_start: float,
+    ) -> AgentRunResult:
+        cap_reason = self.budget_guard.check_cap(state, run_start, pending_steps=1)
+        if cap_reason is not None:
+            return await self._finish_cap_exceeded(
+                state,
+                cap_reason,
+                run_start,
+                session_state=session_state,
             )
-        )
-        return parsed, citations
 
-    async def _persist_memory_turn(
-        self,
-        *,
-        tenant_id: str,
-        session_id: str,
-        query: str,
-        answer_text: str,
-        parsed: GroundedAnswerOutput,
-    ) -> SessionState | None:
-        if self.memory_manager is None:
-            return None
-        params = inspect.signature(self.memory_manager.add_turn).parameters
-        kwargs: dict[str, Any] = {
-            "user_query": query,
-            "assistant_answer": answer_text,
-        }
-        if "user_pinned" in params:
-            kwargs["user_pinned"] = parsed.pin_user_message
-        if "user_metadata" in params and parsed.pin_user_message and parsed.pin_reason:
-            kwargs["user_metadata"] = {"pin_reason": parsed.pin_reason}
-        updated: SessionState = await self.memory_manager.add_turn(tenant_id, session_id, **kwargs)
-        return updated
+        parsed_output, citations = await self.synthesizer.synthesize(
+            state,
+            session_state=session_state,
+        )
+        final_status, abstained = self._resolve_final_status(
+            state,
+            abstained=not parsed_output.sufficient_context,
+        )
+        session_summary, compacted = await self.synthesizer.persist_turn(
+            tenant_id=state.tenant_id,
+            session_id=state.session_id,
+            query=state.query,
+            answer_text=parsed_output.answer,
+            parsed=parsed_output,
+        )
+        latency_ms = round((time.monotonic() - run_start) * 1000, 2)
+        safe_log(
+            _logger,
+            logging.INFO,
+            f"Completed agent run status={final_status}",
+            event=ObservabilityEvent.AGENT_RUN_COMPLETE,
+            request_id=state.request_id,
+            tenant_id=state.tenant_id,
+            session_id=state.session_id,
+            status=final_status,
+            step_count=state.step_count,
+            tokens_used=state.tokens_used,
+            cost_usd=round(state.cost_usd, 8),
+            latency_ms=latency_ms,
+        )
+        return AgentRunResult(
+            request_id=state.request_id,
+            tenant_id=state.tenant_id,
+            session_id=state.session_id,
+            answer=parsed_output.answer,
+            citations=citations,
+            abstained=abstained,
+            status=final_status,
+            plan=state.plan,
+            pending_action=state.pending_action,
+            traces=state.traces,
+            step_count=state.step_count,
+            tokens_used=state.tokens_used,
+            cost_usd=round(state.cost_usd, 8),
+            latency_ms=latency_ms,
+            degraded_to_sparse=state.degraded_to_sparse,
+            user_pinned=parsed_output.pin_user_message,
+            pin_reason=parsed_output.pin_reason,
+            session_summary=session_summary,
+            compacted=compacted,
+        )
 
     async def run(
         self,
@@ -418,21 +431,19 @@ class AgentRuntime:
         search_mode: Literal["dense", "sparse", "hybrid"] = "hybrid",
         include_superseded: bool = False,
     ) -> AgentRunResult:
-        """Execute the bounded Plan -> Act -> Approval Gate -> Synthesize agent loop."""
-        run_start = time.perf_counter()
+        """Execute bounded `PLAN -> ACT -> REFINE -> GATE -> SYNTHESIZE` workflow."""
+        run_start = time.monotonic()
         state = AgentState(
             request_id=request_id,
             tenant_id=tenant_id,
             session_id=session_id,
             query=query,
         )
-
-        session_state: SessionState | None = None
-        prev_compactions = 0
-        if self.memory_manager is not None:
-            session_state = await self.memory_manager.get_context(tenant_id, session_id)
-            prev_compactions = session_state.compacted_count
-
+        session_state: SessionState | None = (
+            await self.memory_manager.get_context(tenant_id, session_id)
+            if self.memory_manager is not None
+            else None
+        )
         available_tools = await self.mcp_client.list_tools()
         plan, plan_usage = await self.planner.create_plan(
             request_id=request_id,
@@ -455,125 +466,54 @@ class AgentRuntime:
             )
         )
 
-        synthesized = False
-        parsed_output: GroundedAnswerOutput | None = None
-        citations: list[Citation] = []
+        if plan.intent == "needs_clarification" and not plan.steps:
+            return await self._finish_ask_user(state, plan.reasoning, run_start)
 
-        for step in plan.steps:
-            cap_reason = self._check_cap(state, run_start)
-            if cap_reason is not None:
-                return self._finish_cap_exceeded(
-                    state,
-                    cap_reason,
-                    run_start,
-                    session_summary=session_state.summary if session_state is not None else "",
-                )
+        batches = self.step_executor.build_step_batches(plan.steps)
+        read_batches = [b for b in batches if b[0].action in _READ_PHASE_ACTIONS]
+        approval_batches = [b for b in batches if b[0].action == "request_approval"]
 
-            if step.action == "retrieve_kb":
-                await self._execute_retrieve_kb(
-                    state,
-                    step,
-                    top_k=top_k,
-                    search_mode=search_mode,
-                    include_superseded=include_superseded,
-                )
-            elif step.action in {"call_mcp_tool", "request_approval"}:
-                await self._execute_tool_step(state, step)
-            elif step.action == "synthesize":
-                parsed_output, citations = await self._synthesize(
-                    state,
-                    session_state=session_state,
-                    step_latency_ms_start=time.perf_counter(),
-                )
-                synthesized = True
+        early = await self._execute_planned_reads(
+            state,
+            read_batches,
+            session_state=session_state,
+            run_start=run_start,
+            top_k=top_k,
+            search_mode=search_mode,
+            include_superseded=include_superseded,
+        )
+        if early is not None:
+            return early
 
-        if not synthesized:
-            cap_reason = self._check_cap(state, run_start)
-            if cap_reason is not None:
-                return self._finish_cap_exceeded(
-                    state,
-                    cap_reason,
-                    run_start,
-                    session_summary=session_state.summary if session_state is not None else "",
-                )
-            parsed_output, citations = await self._synthesize(
+        if self._should_refine(state, plan):
+            early = await self._run_refine_phase(
                 state,
+                available_tools=available_tools,
                 session_state=session_state,
-                step_latency_ms_start=time.perf_counter(),
+                run_start=run_start,
+                top_k=top_k,
+                search_mode=search_mode,
+                include_superseded=include_superseded,
             )
+            if early is not None:
+                return early
 
-        assert parsed_output is not None
-        abstained = not parsed_output.sufficient_context
-        final_status: Literal[
-            "completed",
-            "awaiting_approval",
-            "cap_exceeded",
-            "abstained",
-            "failed",
-        ]
-        if state.status == "awaiting_approval" and state.pending_action is not None:
-            final_status = "awaiting_approval"
-            abstained = False
-        elif state.validation_failed and abstained:
-            final_status = "failed"
-        elif abstained:
-            final_status = "abstained"
-        else:
-            final_status = "completed"
+        early = await self._execute_planned_approvals(
+            state,
+            approval_batches,
+            session_state=session_state,
+            run_start=run_start,
+            top_k=top_k,
+            search_mode=search_mode,
+            include_superseded=include_superseded,
+        )
+        if early is not None:
+            return early
 
-        updated_session = await self._persist_memory_turn(
-            tenant_id=tenant_id,
-            session_id=session_id,
-            query=query,
-            answer_text=parsed_output.answer,
-            parsed=parsed_output,
-        )
-        session_summary = (
-            updated_session.summary
-            if updated_session is not None
-            else (session_state.summary if session_state is not None else "")
-        )
-        compacted = (
-            updated_session.compacted_count > prev_compactions
-            if updated_session is not None
-            else False
-        )
-        latency_ms = round((time.perf_counter() - run_start) * 1000, 2)
-
-        safe_log(
-            _logger,
-            logging.INFO,
-            f"Completed agent run status={final_status}",
-            event=ObservabilityEvent.AGENT_RUN_COMPLETE,
-            request_id=request_id,
-            tenant_id=tenant_id,
-            session_id=session_id,
-            status=final_status,
-            step_count=state.step_count,
-            tokens_used=state.tokens_used,
-            cost_usd=round(state.cost_usd, 8),
-            latency_ms=latency_ms,
-        )
-        return AgentRunResult(
-            request_id=request_id,
-            tenant_id=tenant_id,
-            session_id=session_id,
-            answer=parsed_output.answer,
-            citations=citations,
-            abstained=abstained,
-            status=final_status,
-            plan=state.plan,
-            pending_action=state.pending_action,
-            traces=state.traces,
-            step_count=state.step_count,
-            tokens_used=state.tokens_used,
-            cost_usd=round(state.cost_usd, 8),
-            latency_ms=latency_ms,
-            degraded_to_sparse=state.degraded_to_sparse,
-            user_pinned=parsed_output.pin_user_message,
-            pin_reason=parsed_output.pin_reason,
-            session_summary=session_summary,
-            compacted=compacted,
+        return await self._synthesize_and_finalize(
+            state,
+            session_state=session_state,
+            run_start=run_start,
         )
 
 

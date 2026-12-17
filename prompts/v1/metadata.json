@@ -1,6 +1,6 @@
 {
   "version": "v1",
-  "description": "Default Atlas Support Copilot prompt templates with grounded citations, untrusted-context XML isolation, selective message pinning, bounded memory summarization, and M5 agent planning/synthesis.",
+  "description": "Default Atlas Support Copilot prompt templates with grounded citations, untrusted-context XML isolation, selective message pinning, bounded memory summarization, and M5/Option B agent planning, refinement & synthesis.",
   "templates": [
     "rag_chat/system.jinja2",
     "rag_chat/user.jinja2",
@@ -8,6 +8,8 @@
     "memory_summary/user.jinja2",
     "agent_planner/system.jinja2",
     "agent_planner/user.jinja2",
+    "agent_refiner/system.jinja2",
+    "agent_refiner/user.jinja2",
     "agent_synthesizer/system.jinja2",
     "agent_synthesizer/user.jinja2"
   ]

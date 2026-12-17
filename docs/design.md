@@ -16,13 +16,15 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
 > **Flow Governance Rule:** Execution flow diagrams are **not assumed upfront**. Tier 1 (`M4`) FastAPI edge, `rag/` + `prompts/`, `gateway/pricing.py`, grounded RAG `/chat` (JSON & SSE), Small Web UI, and dynamic 50% unpinned session memory compaction flows are implemented and verified in [docs/flows.md](flows.md#1-overall-application-flow-tier-1-verified-in-m4-full-3-layer-agentic-flow-pending-m5m7) and [docs/flows.md](flows.md#4-llm-gateway-session-memory--rag-chat-flows-gatewayllm-gatewaypricingpy-appmemory-prompts-rag--c5-c6). The full 3-layer agentic flow diagram will be recorded after `M5`–`M7` end-to-end execution.
 
 **Planned 3-Layer Component Boundaries:**
+
 - **Layer 1 (`app/`, `guardrails/`):** FastAPI HTTP/SSE edge (`app/main.py` minimal entrypoint + `app/dependencies.py` + `app/routes/` routers `{system, ingest, chat, sessions}.py` serving `GET /` Small Web UI [Tier 1 Bonus], `POST /chat`, `POST /ingest`, `POST /approvals/{approval_id}/decision`, `GET /healthz`, `GET /readyz`, `GET /sessions/{session_id}`), authentication & `TenantContext`, per-tenant rate limit, bounded session memory (`SESSION_MAX_MESSAGES=20` or `SESSION_MAX_TOKENS=5000` including `summary` tokens; compacting `SESSION_COMPACT_RATIO=0.5` of unpinned turns within `SESSION_SUMMARY_MAX_TOKENS=600` while preserving `pinned=True` goals/approvals), and input/output guardrails.
 - **Layer 2 (`rag/`, `agent/`):** Standalone grounded RAG orchestration package (`rag/service.py`, `rag/models.py` with `GroundedAnswerOutput.cited_chunk_ids` and `pin_user_message`, clean customer prose free of inline chunk/doc tags, `_build_grounded_citations(..., allow_fallback=not abstained)` preserving explicit partial-context `cited_chunk_ids` while returning `[]` on abstention with empty `cited_chunk_ids`, and SSE `<citations_json>` trailer stripping delivering `citations` inside `event: done`) + plain Python `asyncio` state machine (`agent/`, `Pydantic v2`) controlling planning, step/token/wall-clock caps, human-approval pause/resume, and bounded evidence reflection.
 - **Layer 3 (`core/`, `memory/`, `prompts/`, `ingest/`, `retrieval/`, `mcp_server/`, `gateway/`, `mock_api/`):** Centralized `.env` configuration (`core/config.py`), standalone conversation/agent memory package (`memory/`), versioned Jinja2 prompt registry (`prompts/manager.py`, `prompts/v1/` via `PROMPT_VERSION=v1`), Postgres 16 + `pgvector` + `tsvector` storage/retrieval, MCP tool server over `mock_api`, and single `gateway/` choke point (including `gateway/pricing.py` `PricingCalculator` + `LLMUsage.cost_usd`, Google Gemini, and local Ollama chat fallback).
 
-*(Separate flows, diagram slots, and concise step descriptions live in [docs/flows.md](flows.md).)*
+_(Separate flows, diagram slots, and concise step descriptions live in [docs/flows.md](flows.md).)_
 
 ### 1.2 Why This Component Split?
+
 - **Layer 1 (`app/`, `guardrails/`):** Isolates HTTP/SSE transport, authentication, `TenantContext` resolution, per-tenant rate limiting, session memory pinning/compaction, and input/output guardrails from reasoning.
 - **Layer 2 (`rag/`, `agent/`):** Separates standalone grounded RAG orchestration (`rag/service.py`, `rag/models.py`) and the pure Python `asyncio` agent state machine (`agent/`) from transport routes so RAG and agentic flows are cleanly reusable across API, SSE, and evaluation harnesses ([ADR-003](adr/003-plain-python-agent-state-machine.md)).
 - **Layer 3 (`core/`, `memory/`, `prompts/`, `ingest/`, `retrieval/`, `mcp_server/`, `gateway/`):** Separates centralized config, bounded/episodic memory (`memory/`), versioned Jinja2 prompt templates (`prompts/`), storage/search, external tool execution behind MCP, and model provider/pricing management (`gateway/pricing.py`) so each backend scales, caches, and fails independently.
@@ -34,33 +36,39 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
 > **Note:** Section-wise Mermaid flow diagrams (`2.1`–`2.6`) will be written and verified only after each subsystem's code is implemented and executed.
 
 ### 2.1 Ingestion Pipeline (`ingest/`) — `C2`
+
 - **Libraries:** `docling` (`DocumentConverter`, `HybridChunker`), `docling-core` (`OpenAITokenizer`), `pymupdf`, `pyyaml`, `tiktoken`, `psycopg` + `pgvector`.
 - **Target Scope:** `ingest/parser.py` parses both `.md` (YAML frontmatter + HTML-comment preservation) and `.pdf` documents via **Docling** (`DocumentConverter` for layout/table/OCR extraction) plus `pymupdf` metadata lookup and Northwind page-banner/page-1 metadata stripping, normalizes metadata (`tenant`, `doc_id`, `title`, `doc_type`, `version`, `effective_date`, `status`, `supersedes`), chunks via **Docling** `HybridChunker` (`ingest/chunker.py`) with `tiktoken` token bounds and `[title > section | version | effective_date | status]` breadcrumbs, embeds via the modular `gateway/embedding/` subpackage (`EmbeddingProvider`, `GoogleEmbeddingProvider`, `EmbeddingProviderManager` / `EmbeddingService` alias — Gemini `EMBEDDING_MODEL` only), and upserts idempotently into Postgres ([ADR-001](adr/001-parsing-chunking-and-kb-versioning.md)).
 - **Reality Flow Diagram:** Verified in `M3` — see [docs/flows.md](flows.md#2-ingestion-pipeline-ingest--c2).
 
 ### 2.2 Retrieval & Sanitization (`retrieval/`) — `C3`, `C4`, `P3`
+
 - **Libraries:** `psycopg` (async), `pgvector`, `sentence-transformers` (`cross-encoder/ms-marco-MiniLM-L-6-v2` default via `RerankerProtocol`).
 - **Target Scope:** Mandatory SQL `WHERE tenant_id = :tenant_id` (plus RLS) before ranking; hybrid pgvector cosine + Postgres `tsvector` GIN fused via RRF with active-version precedence; reranking; untrusted-content sanitization against indirect prompt injection (`sanitize_chunk_text`, `format_untrusted_source_block`).
 - **Reality Flow Diagram:** Verified in `M3` — see [docs/flows.md](flows.md#3-retrieval--sanitization-retrieval--c3-c4-p3).
 
 ### 2.3 Agent Runtime & Reflection (`agent/`) — `A2`, `A3`, `A5`, `A7`
+
 - **Libraries:** Python 3.12+ `asyncio`, `Pydantic v2`.
 - **Target Scope:** Logged `ExecutionPlan` (`A3`), bounded execution loop (`MAX_AGENT_STEPS`, `MAX_TOKENS_PER_REQUEST`, `MAX_WALL_CLOCK_SECONDS`), Pydantic v2 tool argument validation (`A7`), bounded evidence reflection (`A5`), and explicit abstention when unsupported (`C5`).
-- **Reality Flow Diagram:** *Pending `M5`–`M6` implementation and execution verification.*
+- **Reality Flow Diagram:** _Pending `M5`–`M6` implementation and execution verification._
 
 ### 2.4 Human Approval Pause / Resume (`approvals`) — `A4`
+
 - **Target Scope:** Intercept state-changing tool calls (`draft_refund`) prior to MCP execution, persist checkpoint + `idempotency_key` in Postgres `approval_requests`, return a helpful user-facing `answer` summarizing verified findings + explicit human-review status (`awaiting_approval`, `approval_id`), and resume atomically via `POST /approvals/{approval_id}/decision`. On both `approve` and `reject`, return the human **decision (`approved` | `rejected`) and reviewer description (`comment`)** back to the originating `session_id` (persisted in session history and returned in the resume response).
-- **Reality Flow Diagram:** *Pending `M6` implementation and execution verification.*
+- **Reality Flow Diagram:** _Pending `M6` implementation and execution verification._
 
 ### 2.5 Guardrails, LLM Gateway & Observability (`guardrails/`, `gateway/`) — `P2`–`P6`
+
 - **Libraries:** `google-genai`, `httpx` (Ollama + `mock_api`), `structlog`, Postgres `request_traces`.
 - **Target Scope:** Single `gateway/` choke point with `gateway/pricing.py` (`PricingCalculator` populating `LLMUsage.cost_usd` starting in `M4`), per-request & project USD budgets (`M7`), deterministic caching, timeouts + jittered retries + circuit breaker with Ollama local chat fallback, input/output guardrails, and `request_id`-linked logs/traces.
-- **Reality Flow Diagram:** *Pending `M7` implementation and execution verification.*
+- **Reality Flow Diagram:** _Pending `M7` implementation and execution verification._
 
 ### 2.6 Evaluation Harness (`eval/`) — `P1`
+
 - **Libraries:** `pytest` / standalone `eval/run_eval.py`, `numpy`, `scipy`.
 - **Target Scope:** `>= 45` tagged cases × 3 trials × 2 versions (`V1` vs `V2`), 5 deterministic code graders + 1 human-calibrated LLM judge, 95% Wilson & paired bootstrap confidence intervals, written to `eval/REPORT.md`.
-- **Reality Flow Diagram:** *Pending `M8` implementation and execution verification.*
+- **Reality Flow Diagram:** _Pending `M8` implementation and execution verification._
 
 ---
 
@@ -91,25 +99,27 @@ All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No com
 
 ## 4. Key Trade-Offs Summary
 
-| Choice | Chosen Approach | Trade-Off Accepted |
-|---|---|---|
-| **Ingestion vs. Agent** | Docling (`DocumentConverter` + `HybridChunker`) for `ingest/` + plain Python for `agent/` | Gains unified layout-aware `.md`/`.pdf`/table/OCR parsing and structure-aware chunking with concise code while keeping agent caps, pause/resume, and code behavior 100% transparent; trades ~1–2 GB of Docling dependencies/weights for layout fidelity ([ADR-001](adr/001-parsing-chunking-and-kb-versioning.md)). |
-| **Vector Store** | Single Postgres 16 + `pgvector` + FTS RRF | Avoids extra vector DB ops and makes SQL `tenant_id` isolation atomic; slightly lower peak QPS at >10M chunks than specialized engines (irrelevant at 40-tenant SaaS scale). |
-| **Reranker** | Local cross-encoder default behind `RerankerProtocol` | Zero extra API cost/rate-limit pressure during evals; adds ~250 MB RAM footprint, with `gateway/` LLM reranker pluggable later. |
-| **Embeddings vs. Chat Fallback** | Gemini-only embeddings; Ollama local fallback for chat | Guarantees zero vector-space mismatch in `pgvector`; if Gemini embedding API is down during `/chat`, vector search degrades gracefully to FTS keyword search. |
+| Choice                           | Chosen Approach                                                                           | Trade-Off Accepted                                                                                                                                                                                                                                                                                                  |
+| -------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Ingestion vs. Agent**          | Docling (`DocumentConverter` + `HybridChunker`) for `ingest/` + plain Python for `agent/` | Gains unified layout-aware `.md`/`.pdf`/table/OCR parsing and structure-aware chunking with concise code while keeping agent caps, pause/resume, and code behavior 100% transparent; trades ~1–2 GB of Docling dependencies/weights for layout fidelity ([ADR-001](adr/001-parsing-chunking-and-kb-versioning.md)). |
+| **Vector Store**                 | Single Postgres 16 + `pgvector` + FTS RRF                                                 | Avoids extra vector DB ops and makes SQL `tenant_id` isolation atomic; slightly lower peak QPS at >10M chunks than specialized engines (irrelevant at 40-tenant SaaS scale).                                                                                                                                        |
+| **Reranker**                     | Local cross-encoder default behind `RerankerProtocol`                                     | Zero extra API cost/rate-limit pressure during evals; adds ~250 MB RAM footprint, with `gateway/` LLM reranker pluggable later.                                                                                                                                                                                     |
+| **Embeddings vs. Chat Fallback** | Gemini-only embeddings; Ollama local fallback for chat                                    | Guarantees zero vector-space mismatch in `pgvector`; if Gemini embedding API is down during `/chat`, vector search degrades gracefully to FTS keyword search.                                                                                                                                                       |
 
 ---
 
 ## 5. Cost Control & 100,000 Requests/Month Estimate (`P6`)
 
 ### 5.1 Implemented Cost Controls
+
 - **Lightweight Default Models:** `gemini-3.5-flash-lite` (`CHAT_MODEL`) and `gemini-3.1-flash-lite` (`JUDGE_MODEL`) configured via `.env`.
 - **Local Cross-Encoder Reranking:** Eliminates per-query rerank API token spend.
 - **Batching & Caching:** `ingest/` batches embeddings; `gateway/` caches repeated query embeddings and deterministic lookups (`TTL` configurable).
 - **Hard Caps:** `MAX_AGENT_STEPS=6`, `MAX_TOKENS_PER_REQUEST=12000`, `MAX_REQUEST_BUDGET_USD=0.05`, and `DAILY_SPEND_CAP_USD=5.00` keep total project build + eval spend well below the **$25.00 USD** ceiling.
 
 ### 5.2 Projected Monthly Cost Model (100,000 Requests/Month — Modeling Assumption)
-*Note: Actual unit rates vary by Gemini tier at billing time; figures below use standard Flash-Lite-class pricing assumptions (~$0.10 / 1M input tokens, ~$0.40 / 1M output tokens, ~$0.015 / 1M embedding tokens — clearly labeled as an estimate, not observed billing).*
+
+_Note: Actual unit rates vary by Gemini tier at billing time; figures below use standard Flash-Lite-class pricing assumptions (~$0.10 / 1M input tokens, ~$0.40 / 1M output tokens, ~$0.015 / 1M embedding tokens — clearly labeled as an estimate, not observed billing)._
 
 - **Workload Mix Assumption (100k requests/mo):**
   - 60% standard RAG queries (`~2,200` input tokens, `~250` output tokens across plan + answer + reflection)

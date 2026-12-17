@@ -3,6 +3,11 @@ Earlier session summary:
 {{ session_summary }}
 
 {% endif %}
+{% if cap_reached_note %}
+Execution limit notice:
+{{ cap_reached_note }}
+
+{% endif %}
 Retrieved knowledge base context:
 {{ context_blocks if context_blocks else "(none)" }}
 

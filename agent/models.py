@@ -1,4 +1,4 @@
-"""Pydantic v2 state, plan, trace, and result models for the Atlas agent runtime (A2-A4, A7)."""
+"""Pydantic v2 state, plan, refinement, trace, and result models for the Atlas agent runtime."""
 
 from __future__ import annotations
 
@@ -14,26 +14,54 @@ class PlanStep(BaseModel):
     """Single planned action inside an inspectable ExecutionPlan."""
 
     step_id: int = Field(ge=1)
-    action: Literal["retrieve_kb", "call_mcp_tool", "request_approval", "synthesize"]
+    action: Literal["retrieve_kb", "call_mcp_tool", "request_approval", "ask_user", "synthesize"]
     rationale: str = ""
     tool_name: str | None = None
     tool_args: dict[str, Any] = Field(default_factory=dict)
     kb_query: str | None = None
+    parallel_group: int | None = None
+    question: str | None = None
 
 
 class ExecutionPlan(BaseModel):
     """Inspectable multi-step plan generated and logged prior to step execution (A3)."""
 
-    intent: Literal["kb_only", "tool_lookup", "refund_workflow", "out_of_scope"]
+    intent: Literal[
+        "kb_only",
+        "tool_lookup",
+        "refund_workflow",
+        "needs_clarification",
+        "out_of_scope",
+    ]
     reasoning: str = ""
     steps: list[PlanStep] = Field(default_factory=list)
+
+
+class NextStepDecision(BaseModel):
+    """Structured observation-driven refinement step produced after reading tool/KB outputs."""
+
+    action: Literal["retrieve_kb", "call_mcp_tool", "request_approval", "ask_user", "done"]
+    rationale: str = ""
+    kb_query: str | None = None
+    tool_name: str | None = None
+    tool_args: dict[str, Any] = Field(default_factory=dict)
+    question: str | None = None
 
 
 class AgentStepTrace(BaseModel):
     """Audit record for a single state-machine step execution."""
 
     step_number: int = Field(ge=0)
-    state: Literal["PLAN", "ACT", "APPROVAL_GATE", "SYNTHESIZE", "CAP_EXCEEDED", "ERROR"]
+    state: Literal[
+        "PLAN",
+        "ACT",
+        "REFINE",
+        "APPROVAL_GATE",
+        "ASK_USER",
+        "SYNTHESIZE",
+        "CAP_EXCEEDED",
+        "ERROR",
+    ]
     action: str
     detail: str = ""
     tool_name: str | None = None
@@ -68,12 +96,16 @@ class AgentState(BaseModel):
     tool_outputs: list[dict[str, Any]] = Field(default_factory=list)
     traces: list[AgentStepTrace] = Field(default_factory=list)
     pending_action: PendingApprovalAction | None = None
+    fetched_order_ids: set[str] = Field(default_factory=set)
+    seen_kb_queries: set[str] = Field(default_factory=set)
+    seen_tool_calls: set[str] = Field(default_factory=set)
     degraded_to_sparse: bool = False
     validation_failed: bool = False
     status: Literal[
         "running",
         "completed",
         "awaiting_approval",
+        "awaiting_user_input",
         "cap_exceeded",
         "abstained",
         "failed",
@@ -90,9 +122,14 @@ class AgentRunResult(BaseModel):
     answer: str
     citations: list[Citation] = Field(default_factory=list)
     abstained: bool = False
-    status: Literal["completed", "awaiting_approval", "cap_exceeded", "abstained", "failed"] = (
-        "completed"
-    )
+    status: Literal[
+        "completed",
+        "awaiting_approval",
+        "awaiting_user_input",
+        "cap_exceeded",
+        "abstained",
+        "failed",
+    ] = "completed"
     cap_exceeded_reason: Literal["steps", "tokens", "wall_clock"] | None = None
     plan: ExecutionPlan | None = None
     pending_action: PendingApprovalAction | None = None
@@ -113,6 +150,7 @@ __all__ = [
     "AgentState",
     "AgentStepTrace",
     "ExecutionPlan",
+    "NextStepDecision",
     "PendingApprovalAction",
     "PlanStep",
 ]

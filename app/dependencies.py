@@ -10,11 +10,19 @@ from typing import Protocol
 
 from fastapi import FastAPI, Request
 
+from agent import AgentRuntime, EvidenceReflector
+from agent.approvals import (
+    ApprovalService,
+    ApprovalStoreProtocol,
+    InMemoryApprovalStore,
+    PostgresApprovalStore,
+)
 from core.config import get_settings
 from gateway.embedding import EmbeddingService
 from gateway.llm import LLMProviderManager
 from gateway.observability import get_logger, safe_log
 from ingest.pipeline import IngestionPipeline
+from mcp_server.client import MCPToolClient
 from memory.in_memory_store import InMemorySessionStore
 from memory.manager import SessionMemoryManager
 from memory.postgres_store import PostgresSessionStore
@@ -41,6 +49,10 @@ class RuntimeOverrides:
     ingestion_pipeline: IngestionPipeline | None = None
     vector_store: PGVectorStoreAdapter | None = None
     session_store: SessionStoreProtocol | None = None
+    mcp_client: MCPToolClient | None = None
+    approval_store: ApprovalStoreProtocol | None = None
+    approval_service: ApprovalService | None = None
+    agent_runtime: AgentRuntime | None = None
     db_health_check: Callable[[], bool | Awaitable[bool]] | None = None
 
 
@@ -108,6 +120,20 @@ async def initialize_app_state(fastapi_app: FastAPI) -> None:
     await _init_store_schema(active_vector_store, "Vector store")
     await _init_store_schema(active_session_store, "Session store")
 
+    active_approval_store: ApprovalStoreProtocol | None = overrides.approval_store
+    if active_approval_store is None and (
+        overrides.approval_service is None or overrides.agent_runtime is None
+    ):
+        active_approval_store = (
+            PostgresApprovalStore(connection_string=settings.database_url)
+            if isinstance(active_session_store, PostgresSessionStore)
+            else InMemoryApprovalStore()
+        )
+    await _init_store_schema(
+        active_approval_store if isinstance(active_approval_store, PostgresApprovalStore) else None,
+        "Approval store",
+    )
+
     active_embedding_service: EmbeddingService | None = None
     if overrides.retrieval_service is None or overrides.ingestion_pipeline is None:
         with contextlib.suppress(Exception):
@@ -139,12 +165,35 @@ async def initialize_app_state(fastapi_app: FastAPI) -> None:
             embedding_service=active_embedding_service,
         )
 
+    active_mcp_client = overrides.mcp_client or MCPToolClient()
+    active_approval_service = overrides.approval_service
+    if active_approval_service is None and active_approval_store is not None:
+        active_approval_service = ApprovalService(
+            store=active_approval_store,
+            mcp_client=active_mcp_client,
+            memory_manager=active_memory,
+        )
+
+    active_agent_runtime = overrides.agent_runtime
+    if active_agent_runtime is None and active_retrieval is not None:
+        active_agent_runtime = AgentRuntime(
+            retrieval_service=active_retrieval,
+            mcp_client=active_mcp_client,
+            llm_service=active_llm,
+            memory_manager=active_memory,
+            reflector=EvidenceReflector(llm_service=active_llm),
+        )
+
     fastapi_app.state.llm_service = active_llm
     fastapi_app.state.vector_store = active_vector_store
     fastapi_app.state.session_store = active_session_store
     fastapi_app.state.retrieval_service = active_retrieval
     fastapi_app.state.memory_manager = active_memory
     fastapi_app.state.ingestion_pipeline = active_ingest
+    fastapi_app.state.mcp_client = active_mcp_client
+    fastapi_app.state.approval_store = active_approval_store
+    fastapi_app.state.approval_service = active_approval_service
+    fastapi_app.state.agent_runtime = active_agent_runtime
     fastapi_app.state.rag_service = (
         RAGChatService(
             retrieval_service=active_retrieval,

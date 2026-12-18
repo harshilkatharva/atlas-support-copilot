@@ -118,16 +118,20 @@ class ObservabilityEvent(StrEnum):
     MCP_TOOL_CALL_START = "mcp_tool_call_start"
     MCP_TOOL_CALL_SUCCESS = "mcp_tool_call_success"
     MCP_TOOL_CALL_FAILED = "mcp_tool_call_failed"
+    MCP_TOOL_RETRY = "mcp_tool_retry"
     MCP_TOOL_TIMEOUT = "mcp_tool_timeout"
 
-    # Agent events
+    # Agent & Approval events
     AGENT_PLAN_CREATED = "agent_plan_created"
     AGENT_STEP_START = "agent_step_start"
     AGENT_STEP_COMPLETE = "agent_step_complete"
     AGENT_APPROVAL_GATE = "agent_approval_gate"
+    AGENT_REFLECTION = "agent_reflection"
     AGENT_CAP_EXCEEDED = "agent_cap_exceeded"
     AGENT_TIMEOUT = "agent_timeout"
     AGENT_RUN_COMPLETE = "agent_run_complete"
+    APPROVAL_CREATED = "approval_created"
+    APPROVAL_DECIDED = "approval_decided"
 
 
 def is_sensitive_key(key: str) -> bool:

@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     max_wall_clock_seconds: float = 30.0
     max_reflection_revisions: int = 2
     mcp_timeout_seconds: float = 10.0
+    mcp_max_retries: int = 2
+    mcp_initial_backoff: float = 0.25
+    mcp_max_backoff: float = 5.0
 
     # --- Session Memory Bounds & Prompts ---
     session_max_messages: int = 20

@@ -159,7 +159,7 @@ class GoogleLLMProvider:
             config_kwargs["max_output_tokens"] = max_tokens
         if response_schema is not None:
             config_kwargs["response_mime_type"] = "application/json"
-            config_kwargs["response_schema"] = response_schema
+            config_kwargs["response_json_schema"] = response_schema.model_json_schema()
         return types.GenerateContentConfig(**config_kwargs)
 
     async def complete(

@@ -241,5 +241,33 @@ class PromptTemplateManager:
         )
         return system_content, user_content
 
+    def render_agent_reflector_prompts(
+        self,
+        *,
+        tenant_id: str,
+        query: str,
+        draft_answer: str,
+        context_blocks: str = "",
+        tool_outputs_text: str = "",
+        session_summary: str = "",
+        version: str | None = None,
+    ) -> tuple[str, str]:
+        """Render and return `(system_prompt, user_prompt)` for bounded evidence reflection."""
+        system_content = self.render_template(
+            "agent_reflector/system.jinja2",
+            version=version,
+            tenant_id=tenant_id,
+        )
+        user_content = self.render_template(
+            "agent_reflector/user.jinja2",
+            version=version,
+            query=query,
+            draft_answer=draft_answer,
+            context_blocks=context_blocks,
+            tool_outputs_text=tool_outputs_text,
+            session_summary=session_summary.strip(),
+        )
+        return system_content, user_content
+
 
 __all__ = ["PromptTemplateManager"]

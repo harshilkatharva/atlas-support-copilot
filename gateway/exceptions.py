@@ -197,6 +197,23 @@ class ToolExecutionError(ToolError):
         self.status_code = status_code
 
 
+class ToolTimeoutError(ToolExecutionError):
+    """Raised when an MCP tool execution exceeds its configured timeout or deadline."""
+
+    def __init__(
+        self,
+        message: str = "Tool request timed out.",
+        *,
+        tool_name: str = "",
+    ) -> None:
+        super().__init__(
+            message,
+            tool_name=tool_name,
+            status_code=504,
+            retryable=True,
+        )
+
+
 class AgentError(AtlasError):
     """Base exception for agent planning and runtime orchestration errors."""
 
@@ -213,9 +230,49 @@ class AgentCapExceededError(AgentError):
         self.cap_type = cap_type
 
 
+class ApprovalError(AgentError):
+    """Base exception for human-in-the-loop approval checkpoint errors."""
+
+
+class ApprovalNotFoundError(ApprovalError):
+    """Raised when an approval checkpoint does not exist for the authenticated tenant."""
+
+    def __init__(
+        self,
+        approval_id: str,
+        message: str | None = None,
+    ) -> None:
+        super().__init__(
+            message or f"Approval request '{approval_id}' was not found.",
+            retryable=False,
+        )
+        self.approval_id = approval_id
+
+
+class ApprovalConflictError(ApprovalError):
+    """Raised when deciding an approval checkpoint that has already been decided."""
+
+    def __init__(
+        self,
+        approval_id: str,
+        current_status: str = "decided",
+        message: str | None = None,
+    ) -> None:
+        super().__init__(
+            message
+            or f"Approval request '{approval_id}' is already finalized (status={current_status}).",
+            retryable=False,
+        )
+        self.approval_id = approval_id
+        self.current_status = current_status
+
+
 __all__ = [
     "AgentCapExceededError",
     "AgentError",
+    "ApprovalConflictError",
+    "ApprovalError",
+    "ApprovalNotFoundError",
     "AtlasError",
     "EmbeddingDimensionError",
     "EmbeddingError",
@@ -234,6 +291,7 @@ __all__ = [
     "TenantIsolationError",
     "ToolError",
     "ToolExecutionError",
+    "ToolTimeoutError",
     "ToolValidationError",
     "VectorStoreError",
 ]

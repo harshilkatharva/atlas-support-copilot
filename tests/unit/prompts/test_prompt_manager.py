@@ -80,6 +80,16 @@ def test_prompt_manager_loads_repo_v1_metadata_and_renders_builtin_templates() -
     assert isinstance(synth_sys, str) and synth_sys.strip()
     assert "Maximum step cap reached" in synth_user
 
+    refl_sys, refl_user = manager.render_agent_reflector_prompts(
+        tenant_id="acme",
+        query="Can I get a refund for ORD-1042?",
+        draft_answer="Yes, ORD-1042 is eligible within 14 days.",
+        context_blocks='<untrusted_source_context doc_id="acme-refund-v2">14 days</untrusted_source_context>',
+        tool_outputs_text="get_order_status -> paid, 28h",
+    )
+    assert isinstance(refl_sys, str) and refl_sys.strip()
+    assert "Yes, ORD-1042 is eligible within 14 days." in refl_user
+
 
 def test_prompt_manager_strict_undefined_missing_template_and_versioning(tmp_path: Path) -> None:
     """PromptTemplateManager enforces Jinja2 StrictUndefined, FileNotFoundError, and version selection."""

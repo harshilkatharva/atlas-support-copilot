@@ -13,7 +13,13 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from core.config import get_settings
-from gateway.exceptions import MemoryValidationError, TenantIsolationError
+from gateway.exceptions import (
+    ApprovalConflictError,
+    ApprovalNotFoundError,
+    MemoryValidationError,
+    TenantIsolationError,
+    ToolValidationError,
+)
 from gateway.llm import LLMProviderManager
 from gateway.observability import configure_logging, install_health_log_filter
 from ingest.pipeline import IngestionPipeline
@@ -23,7 +29,13 @@ from retrieval.pgvector_store import PGVectorStoreAdapter
 from retrieval.service import RetrievalService
 
 from .dependencies import RuntimeOverrides, configure_runtime_overrides, initialize_app_state
-from .routes import chat_router, ingest_router, sessions_router, system_router
+from .routes import (
+    approvals_router,
+    chat_router,
+    ingest_router,
+    sessions_router,
+    system_router,
+)
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
@@ -68,9 +80,43 @@ def _register_middleware_and_handlers(fastapi_app: FastAPI) -> None:
             content={"detail": str(exc) or "Invalid session memory request."},
         )
 
+    @fastapi_app.exception_handler(ApprovalNotFoundError)
+    async def _approval_not_found_handler(
+        request: Request,
+        exc: ApprovalNotFoundError,
+    ) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"detail": str(exc) or "Approval request not found."},
+        )
+
+    @fastapi_app.exception_handler(ApprovalConflictError)
+    async def _approval_conflict_handler(
+        request: Request,
+        exc: ApprovalConflictError,
+    ) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc) or "Approval request is already finalized."},
+        )
+
+    @fastapi_app.exception_handler(ToolValidationError)
+    async def _tool_validation_handler(
+        request: Request,
+        exc: ToolValidationError,
+    ) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={"detail": str(exc) or "Invalid tool arguments."},
+        )
+
 
 def create_app(
     *,
+    overrides: RuntimeOverrides | None = None,
     retrieval_service: RetrievalService | None = None,
     llm_service: LLMProviderManager | None = None,
     memory_manager: SessionMemoryManager | None = None,
@@ -85,18 +131,16 @@ def create_app(
         version="0.1.0",
         lifespan=_lifespan,
     )
-    configure_runtime_overrides(
-        fastapi_app,
-        RuntimeOverrides(
-            retrieval_service=retrieval_service,
-            llm_service=llm_service,
-            memory_manager=memory_manager,
-            ingestion_pipeline=ingestion_pipeline,
-            vector_store=vector_store,
-            session_store=session_store,
-            db_health_check=db_health_check,
-        ),
+    resolved_overrides = overrides or RuntimeOverrides(
+        retrieval_service=retrieval_service,
+        llm_service=llm_service,
+        memory_manager=memory_manager,
+        ingestion_pipeline=ingestion_pipeline,
+        vector_store=vector_store,
+        session_store=session_store,
+        db_health_check=db_health_check,
     )
+    configure_runtime_overrides(fastapi_app, resolved_overrides)
 
     if _STATIC_DIR.exists():
         fastapi_app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
@@ -104,7 +148,7 @@ def create_app(
     _register_middleware_and_handlers(fastapi_app)
     configure_logging(level=get_settings().log_level)
     install_health_log_filter()
-    for router in (system_router, ingest_router, chat_router, sessions_router):
+    for router in (system_router, ingest_router, chat_router, approvals_router, sessions_router):
         fastapi_app.include_router(router)
 
     return fastapi_app

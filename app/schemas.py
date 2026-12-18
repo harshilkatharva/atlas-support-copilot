@@ -27,6 +27,7 @@ class ChatRequest(BaseModel):
     session_id: str = "default"
     query: str
     stream: bool = False
+    mode: Literal["rag", "agent"] = "rag"
     top_k: int = Field(default=5, gt=0)
     search_mode: Literal["dense", "sparse", "hybrid"] = "hybrid"
     include_superseded: bool = False
@@ -58,6 +59,14 @@ class ChatResponse(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
     abstained: bool = False
     status: str = "completed"
+    cap_exceeded_reason: str | None = None
+    plan: Any = None
+    pending_action: Any = None
+    traces: list[Any] = Field(default_factory=list)
+    reflection: Any = None
+    step_count: int = 0
+    tokens_used: int = 0
+    cost_usd: float = 0.0
     session_summary: str = ""
     compacted: bool = False
     session_compacted: bool = False

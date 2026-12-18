@@ -1,4 +1,4 @@
-"""Strict Pydantic v2 tool argument schemas and pre-execution validators (A7, C4)."""
+"""Strict Pydantic v2 tool argument schemas and pre-execution validators."""
 
 from __future__ import annotations
 

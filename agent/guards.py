@@ -1,4 +1,4 @@
-"""Execution budget guards and telemetry for step, token, and wall-clock caps (A2)."""
+"""Execution budget guards and telemetry for step, token, and wall-clock caps."""
 
 from __future__ import annotations
 

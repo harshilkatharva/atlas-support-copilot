@@ -94,7 +94,8 @@ async function loadHistory() {
 }
 
 function showApprovalPanel(payload) {
-  activeApprovalId = payload.approval_id || null;
+  activeApprovalId =
+    payload.approval_id || (payload.pending_action && payload.pending_action.approval_id) || null;
   if (!activeApprovalId) return;
   approvalIdBadge.textContent = activeApprovalId;
   approvalDetails.textContent = JSON.stringify(payload, null, 2);
@@ -142,6 +143,7 @@ async function sendStreamingQuery(query) {
         tenant_id: tenantId,
         session_id: sessionId,
         query,
+        mode: "agent",
         stream: true,
       }),
     });

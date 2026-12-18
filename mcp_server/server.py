@@ -11,7 +11,7 @@ from mcp.server.mcpserver.exceptions import ToolError as MCPProtocolToolError
 from pydantic import BaseModel
 
 from core.config import get_settings
-from gateway.exceptions import ToolExecutionError, ToolValidationError
+from gateway.exceptions import ToolExecutionError, ToolTimeoutError, ToolValidationError
 from mcp_server.schemas import (
     DraftRefundArgs,
     GetOrderStatusArgs,
@@ -88,11 +88,9 @@ class MockAPIClient:
                     json=json_body,
                 )
         except httpx.TimeoutException as err:
-            raise ToolExecutionError(
+            raise ToolTimeoutError(
                 f"Tool '{tool_name}' timed out after {self.timeout_seconds}s calling {path}.",
                 tool_name=tool_name,
-                status_code=504,
-                retryable=True,
             ) from err
         except httpx.HTTPError as err:
             raise ToolExecutionError(

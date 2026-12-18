@@ -1,4 +1,4 @@
-"""Plain Python asyncio agent runtime and state models (M5-M6)."""
+"""Plain Python asyncio agent runtime and state models."""
 
 from agent.executor import StepExecutor
 from agent.guards import ExecutionBudgetGuard
@@ -10,9 +10,12 @@ from agent.models import (
     NextStepDecision,
     PendingApprovalAction,
     PlanStep,
+    ReflectionTrace,
+    ReflectionVerdict,
 )
 from agent.planner import AgentPlanner
 from agent.refiner import ObservationRefiner, RefineOutcome
+from agent.reflector import EvidenceReflector
 from agent.runtime import AgentRuntime
 from agent.synthesizer import AnswerSynthesizer
 
@@ -23,6 +26,7 @@ __all__ = [
     "AgentState",
     "AgentStepTrace",
     "AnswerSynthesizer",
+    "EvidenceReflector",
     "ExecutionBudgetGuard",
     "ExecutionPlan",
     "NextStepDecision",
@@ -30,5 +34,7 @@ __all__ = [
     "PendingApprovalAction",
     "PlanStep",
     "RefineOutcome",
+    "ReflectionTrace",
+    "ReflectionVerdict",
     "StepExecutor",
 ]

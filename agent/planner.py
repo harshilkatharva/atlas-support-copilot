@@ -1,4 +1,4 @@
-"""Inspectable multi-step planner generating ExecutionPlan before execution (A3)."""
+"""Inspectable multi-step planner generating ExecutionPlan before execution."""
 
 from __future__ import annotations
 

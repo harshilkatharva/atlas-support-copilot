@@ -8,9 +8,17 @@ from typing import Any, Literal
 
 from agent.executor import StepExecutor
 from agent.guards import ExecutionBudgetGuard
-from agent.models import AgentRunResult, AgentState, AgentStepTrace, ExecutionPlan, PlanStep
+from agent.models import (
+    AgentRunResult,
+    AgentState,
+    AgentStepTrace,
+    ExecutionPlan,
+    PlanStep,
+    ReflectionTrace,
+)
 from agent.planner import AgentPlanner
 from agent.refiner import ObservationRefiner
+from agent.reflector import EvidenceReflector
 from agent.synthesizer import AnswerSynthesizer
 from app.schemas import Citation
 from gateway.observability import ObservabilityEvent, get_logger, safe_log
@@ -42,6 +50,7 @@ class AgentRuntime:
         step_executor: StepExecutor | None = None,
         refiner: ObservationRefiner | None = None,
         synthesizer: AnswerSynthesizer | None = None,
+        reflector: EvidenceReflector | None = None,
     ) -> None:
         self.prompt_manager = prompt_manager or PromptTemplateManager()
         self.retrieval_service = retrieval_service
@@ -77,6 +86,7 @@ class AgentRuntime:
             memory_manager=memory_manager,
             prompt_manager=self.prompt_manager,
         )
+        self.reflector = reflector
 
     @staticmethod
     def _should_refine(state: AgentState, plan: ExecutionPlan) -> bool:
@@ -175,6 +185,7 @@ class AgentRuntime:
             pin_reason=pin_reason,
             session_summary=session_summary,
             compacted=compacted,
+            reflection=None,
         )
 
     async def _finish_ask_user(
@@ -237,6 +248,7 @@ class AgentRuntime:
             degraded_to_sparse=state.degraded_to_sparse,
             session_summary=session_summary,
             compacted=compacted,
+            reflection=None,
         )
 
     async def _execute_planned_reads(
@@ -372,6 +384,14 @@ class AgentRuntime:
             state,
             session_state=session_state,
         )
+        reflection_trace: ReflectionTrace | None = None
+        if self.reflector is not None:
+            parsed_output, citations, reflection_trace = await self.reflector.verify_and_revise(
+                state,
+                parsed_output,
+                citations=citations,
+                session_state=session_state,
+            )
         final_status, abstained = self._resolve_final_status(
             state,
             abstained=not parsed_output.sufficient_context,
@@ -418,6 +438,7 @@ class AgentRuntime:
             pin_reason=parsed_output.pin_reason,
             session_summary=session_summary,
             compacted=compacted,
+            reflection=reflection_trace,
         )
 
     async def run(

@@ -17,6 +17,7 @@ from .exceptions import (
     LLMValidationError,
     MemoryValidationError,
     TenantIsolationError,
+    ToolValidationError,
 )
 
 PERMANENT_ERROR_CODES = {
@@ -121,6 +122,7 @@ def is_retryable_error(error: Exception) -> bool:
             IngestionError,
             LLMValidationError,
             MemoryValidationError,
+            ToolValidationError,
         ),
     ):
         return False
@@ -131,7 +133,7 @@ def is_retryable_error(error: Exception) -> bool:
     if status_code is not None:
         try:
             code = int(status_code)
-            if code in {400, 401, 403, 404, 422}:
+            if code in {400, 401, 403, 404, 409, 422}:
                 return False
             if code in {408, 429, 500, 502, 503, 504}:
                 err_code = getattr(error, "code", "") or ""

@@ -24,7 +24,7 @@ class PlanStep(BaseModel):
 
 
 class ExecutionPlan(BaseModel):
-    """Inspectable multi-step plan generated and logged prior to step execution (A3)."""
+    """Inspectable multi-step plan generated and logged prior to step execution."""
 
     intent: Literal[
         "kb_only",
@@ -59,6 +59,7 @@ class AgentStepTrace(BaseModel):
         "APPROVAL_GATE",
         "ASK_USER",
         "SYNTHESIZE",
+        "REFLECT",
         "CAP_EXCEEDED",
         "ERROR",
     ]
@@ -71,8 +72,28 @@ class AgentStepTrace(BaseModel):
     success: bool = True
 
 
+class ReflectionVerdict(BaseModel):
+    """Structured verdict produced by bounded evidence reflection."""
+
+    passed: bool
+    issues: list[str] = Field(default_factory=list)
+    revised_answer: str | None = None
+    cited_chunk_ids: list[str] = Field(default_factory=list)
+    should_abstain: bool = False
+
+
+class ReflectionTrace(BaseModel):
+    """Audit summary of bounded evidence reflection iterations on an agent run."""
+
+    revision_count: int = Field(default=0, ge=0)
+    initial_answer: str
+    final_answer: str
+    issues_found: list[str] = Field(default_factory=list)
+    revised: bool = False
+
+
 class PendingApprovalAction(BaseModel):
-    """Pending state-changing tool call awaiting human reviewer approval (A4)."""
+    """Pending state-changing tool call awaiting human reviewer approval."""
 
     approval_id: str | None = None
     tool_name: Literal["draft_refund"] = "draft_refund"
@@ -143,6 +164,7 @@ class AgentRunResult(BaseModel):
     pin_reason: str = ""
     session_summary: str = ""
     compacted: bool = False
+    reflection: ReflectionTrace | None = None
 
 
 __all__ = [
@@ -153,4 +175,6 @@ __all__ = [
     "NextStepDecision",
     "PendingApprovalAction",
     "PlanStep",
+    "ReflectionTrace",
+    "ReflectionVerdict",
 ]

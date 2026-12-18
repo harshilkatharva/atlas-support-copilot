@@ -4,8 +4,8 @@
 
 ---
 
-## 1. Overall Application Flow (Tier 1 Verified in `M4`; Full 3-Layer Agentic Flow Pending `M5`–`M7`)
-- **Tier 1 Short Description (`M4` Verified):** Users interact through the Small Web UI (`GET /`, `GET /ui` serving `app/static/index.html` + `app/static/app.js`), `app/sse_client.py`, or HTTP clients (`POST /chat` JSON & SSE, `POST /ingest`, `GET /sessions/{session_id}`, `GET /healthz`, `GET /readyz`). FastAPI (`app/main.py` minimal entrypoint wiring `app/dependencies.py` and modular `app/routes/` handlers: `system.py`, `ingest.py`, `chat.py`, `sessions.py`) attaches `X-Request-ID`, validates `TenantContext` via `resolve_tenant_context()` and `verify_body_tenant()`, and delegates `/chat` to `rag/service.py` (`RAGChatService.answer()` / `stream_answer()`). `RAGChatService` loads bounded history via `SessionMemoryManager.get_context()`, runs tenant-isolated hybrid retrieval (`RetrievalService.search()`), wraps chunks in `<untrusted_source_context>` blocks (`format_untrusted_source_block()`), renders versioned Jinja2 templates via `PromptTemplateManager` (`prompts/manager.py`, `prompts/v1/`), and routes generation through `LLMProviderManager` (`gateway/llm/` with `PricingCalculator` populating `LLMUsage.cost_usd`). `answer()` passes `response_schema=GroundedAnswerOutput` (`cited_chunk_ids`, `sufficient_context`, `pin_user_message`, `pin_reason`) and resolves `citations` via `_build_grounded_citations(..., cited_chunk_ids=structured.cited_chunk_ids, allow_fallback=not abstained)`—preserving explicit partial-context `cited_chunk_ids` even when `abstained=True` (ignoring hallucinated IDs) while disabling `doc_id` / `retrieved[:3]` fallback (`citations=[]`) when `abstained=True` and `cited_chunk_ids` is empty. `stream_answer()` strips `<citations_json>` via `_split_clean_stream_text()` before yielding `event: token`, parses trailing IDs via `_extract_stream_citations_trailer()`, applies the same `_build_grounded_citations(..., allow_fallback=not abstained)` rule, emits no `event: citation`, and returns resolved `citations` inside `event: done`. Both persist turns via `SessionMemoryManager.add_turn()`.
+## 1. Overall Application Flow (Tier 1 & Tier 2 Verified through `M6`; Guardrails & Gateway Circuit Breaker Pending `M7`)
+- **Tier 1 & Tier 2 Short Description (`M4`–`M6` Verified):** Users interact through the Small Web UI (`GET /`, `GET /ui` serving `app/static/index.html` + `app/static/app.js` with `mode="agent"`), `app/sse_client.py`, or HTTP clients (`POST /chat` JSON & SSE supporting `mode="rag"` and `mode="agent"`, `GET /approvals`, `POST /approvals/{approval_id}/decision`, `POST /ingest`, `GET /sessions/{session_id}`, `GET /healthz`, `GET /readyz`). FastAPI (`app/main.py` minimal entrypoint wiring `app/dependencies.py` and modular `app/routes/` handlers: `system.py`, `ingest.py`, `chat.py`, `approvals.py`, `sessions.py`) attaches `X-Request-ID`, validates `TenantContext` via `resolve_tenant_context()` and `verify_body_tenant()`, and delegates `/chat` either to `RAGChatService` (`mode="rag"`) or `AgentRuntime` + `ApprovalService` + `EvidenceReflector` (`mode="agent"`). In agent mode, SSE emits `plan`, `tool_call`, `token`, `approval_required` (when `status="awaiting_approval"`), and `done` (carrying `ChatResponse` with `plan`, `traces`, `pending_action`, `reflection`, and resolved `citations`).
 - **Verified Tier 1 Flow Diagram (`M4` — FastAPI Edge, `rag/` + `prompts/`, `gateway/pricing.py`, Grounded RAG `/chat` JSON & SSE & Small Web UI):**
 
 ```mermaid
@@ -36,7 +36,7 @@ flowchart TD
     StreamPost --> SaveStreamTurn["_persist_turn() -> emit event: done (ChatResponse with citations)"]
 ```
 
-- **Full 3-Layer Agentic & Guardrails Flow (`agent/`, `mcp_server/`, `guardrails/`):** *Pending `M5`–`M7` implementation and end-to-end execution verification.*
+- **Tier 2 Agentic Routes (`agent/`, `agent/approvals/`, `mcp_server/`):** Verified in `M5`–`M6` (Sections 5 & 6 below). **Tier 3 Guardrails & Gateway Circuit Breaker (`guardrails/`, `gateway/`):** *Pending `M7` implementation and verification.*
 
 ---
 
@@ -121,15 +121,65 @@ flowchart TD
 
 ---
 
-## 5. Agent Runtime & Reflection (`agent/`) — `A2`, `A3`, `A5`, `A7`
-- **Short Description:** Emits and logs a structured `ExecutionPlan`, iterates within hard caps (`MAX_AGENT_STEPS`, `MAX_TOKENS_PER_REQUEST`, `MAX_WALL_CLOCK_SECONDS`), validates tool arguments with Pydantic v2 before execution, pauses at `APPROVAL_GATE` for `draft_refund`, and runs bounded reflection (`MAX_REFLECTION_REVISIONS`) against retrieved evidence before final output or abstention.
-- **Verified Flow Diagram:** *Pending `M5`–`M6` implementation and execution verification.*
+## 5. Agent Runtime, MCP Resilience & Evidence Reflection (`agent/`, `mcp_server/`) — `A1`, `A2`, `A3`, `A5`, `A6`, `A7`
+- **Short Description (`M5`–`M6` Verified):** `AgentRuntime.run()` (`agent/runtime.py`) loads `SessionMemoryManager.get_context()`, discovers tools via `MCPToolClient.list_tools()`, generates and logs `ExecutionPlan` (`AgentPlanner.create_plan()` -> `ObservabilityEvent.AGENT_PLAN_CREATED`) before any `ACT` step, and groups steps via `StepExecutor.build_step_batches()` (`parallel_group` executed concurrently with `asyncio.gather()`). `ExecutionBudgetGuard` enforces hard limits (`max_agent_steps=6`, `max_tokens_per_request=12000`, `max_wall_clock_seconds=30.0`), while `StepExecutor` auto-hydrates `get_order_status` from `get_ticket` `order_id` results when needed and calls `MCPToolClient.call_tool()` (`validate_tool_arguments()` -> `execute_with_retry()` with backoff on transient `503`/`504`, fast-fail on `403`/`409`/`ToolValidationError`, and `ToolTimeoutError` handling). For `tool_lookup`/`refund_workflow` intents, `ObservationRefiner.refine()` runs bounded `NextStepDecision` follow-ups; any `request_approval` step pauses via `PendingApprovalAction`. Finally, `AnswerSynthesizer.synthesize()` generates `GroundedAnswerOutput`, and when configured `EvidenceReflector.verify_and_revise()` audits the draft against isolated `<untrusted_source_context>` and `<untrusted_tool_output>` evidence for up to `max_reflection_revisions=2` rounds (`ReflectionVerdict` / `ReflectionTrace`) before `persist_turn()`.
+- **Verified Flow Diagram (`M5`–`M6`):**
+
+```mermaid
+flowchart TD
+    Start["AgentRuntime.run(mode='agent')"] --> Plan["MCPToolClient.list_tools() -> AgentPlanner.create_plan() (log AGENT_PLAN_CREATED)"]
+    Plan --> Clarify{"intent == needs_clarification and no steps?"}
+    Clarify -- "Yes" --> AskUser["_finish_ask_user() -> status='awaiting_user_input'"]
+    Clarify -- "No" --> Batches["StepExecutor.build_step_batches() (parallel_group via asyncio.gather)"]
+
+    Batches --> Guard{"ExecutionBudgetGuard.check_cap(steps, tokens, wall_clock)"}
+    Guard -- "Cap Hit" --> CapSynth{"reason == 'steps' and tokens/clock ok?"}
+    CapSynth -- "Yes" --> Partial["AnswerSynthesizer.synthesize(cap_reached_note) -> status='cap_exceeded'"]
+    CapSynth -- "No" --> CapAbstain["Fixed cap notice -> status='cap_exceeded'"]
+
+    Guard -- "OK" --> Act["StepExecutor: RetrievalService.search() | MCPToolClient.call_tool() (validate + execute_with_retry) | auto-hydrate order"]
+    Act -- "ToolError (non-validation)" --> ToolFallback["Record ok=False tool_outputs entry (allow safe fallback answer)"]
+    Act -- "OK" --> RefineGate{"tool_lookup or refund_workflow & ok?"}
+    ToolFallback --> RefineGate
+
+    RefineGate -- "Yes" --> Refine["ObservationRefiner.refine() -> NextStepDecision (call_mcp_tool / retrieve_kb / request_approval / ask_user / done)"]
+    RefineGate -- "No" --> GateCheck
+    Refine --> GateCheck{"request_approval / PendingApprovalAction?"}
+
+    GateCheck -- "Yes" --> SetAwait["state.status = 'awaiting_approval' -> ApprovalService.create_checkpoint() in /chat"]
+    GateCheck -- "No" --> Synth["AnswerSynthesizer.synthesize() -> GroundedAnswerOutput + build_grounded_citations()"]
+    SetAwait --> Synth
+
+    Synth --> ReflectGate{"EvidenceReflector enabled?"}
+    ReflectGate -- "No" --> Persist
+    ReflectGate -- "Yes" --> Reflect["EvidenceReflector.verify_and_revise() (<= max_reflection_revisions=2: passed | revise | should_abstain)"]
+    Reflect --> Persist["AnswerSynthesizer.persist_turn() -> AgentRunResult (with traces & reflection)"]
+```
 
 ---
 
-## 6. Human-in-the-Loop Approval Pause / Resume (`approvals`) — `A4`
-- **Short Description:** Intercepts `draft_refund`, saves an `approval_requests` checkpoint + `idempotency_key` in Postgres, and immediately returns a grounded user-facing answer plus human-review notice (`status="awaiting_approval"`). On `POST /approvals/{id}/decision` (`approve` or `reject`), atomically transitions the checkpoint, executes `draft_refund` if approved, and returns **both the decision and reviewer description (`comment`) back to the originating `session_id`** (persisted in session history and returned in the API/UI response).
-- **Verified Flow Diagram:** *Pending `M6` implementation and execution verification.*
+## 6. Human-in-the-Loop Approval Pause / Resume (`agent/approvals/`, `app/routes/approvals.py`) — `A4`
+- **Short Description (`M6` Verified):** When `AgentRuntime` produces `status="awaiting_approval"` with `PendingApprovalAction`, `app/routes/chat.py` calls `ApprovalService.create_checkpoint()`, which validates `DraftRefundArgs` via `validate_tool_arguments(..., expected_tenant_id=tenant_id)`, sets `idempotency_key=approval_id`, persists a `pending` row in `PostgresApprovalStore` (`approval_requests` table with RLS + tenant filter) or `InMemoryApprovalStore`, and returns `pending_action` (`approval_id`, `resume_endpoint="/approvals/{id}/decision"`) immediately without executing `draft_refund` (plus SSE `approval_required` when `stream=true`). When a reviewer posts `ApprovalDecisionRequest` (`approve` or `reject` with `reviewer_id` and `description`/`comment`) to `POST /approvals/{approval_id}/decision`, `ApprovalService.decide()` calls `store.claim_pending_decision()` (`UPDATE ... WHERE tenant_id = %s AND approval_id = %s AND status = 'pending' RETURNING *`), raising `404 ApprovalNotFoundError` for missing/cross-tenant IDs and `409 ApprovalConflictError` on duplicate/concurrent clicks. Only the single atomic winner proceeds: `"approve"` invokes `MCPToolClient.call_tool("draft_refund", idempotency_key=approval_id)` and stores `draft_id`; `"reject"` skips `draft_refund`; both pin the reviewer decision, rationale, and `draft_id` (`pinned=True`) into the originating `session_id` via `SessionMemoryManager.add_message()`.
+- **Verified Flow Diagram (`M6`):**
+
+```mermaid
+flowchart TD
+    Pause["AgentRuntime -> PendingApprovalAction(tool='draft_refund')"] --> Create["ApprovalService.create_checkpoint(): validate DraftRefundArgs + idempotency_key=approval_id"]
+    Create --> StorePending[("ApprovalStore.create_checkpoint() -> status='pending' (Postgres RLS / InMemory)")]
+    StorePending --> ReturnPause["Return POST /chat status='awaiting_approval' (+ SSE event: approval_required; NO draft_refund run)"]
+
+    Reviewer["Reviewer -> POST /approvals/{approval_id}/decision (X-Tenant-ID, decision, reviewer_id, description|comment)"] --> Claim["store.claim_pending_decision(): atomic UPDATE WHERE tenant_id=%s AND status='pending'"]
+    Claim -- "Missing / Cross-Tenant" --> Err404["404 ApprovalNotFoundError"]
+    Claim -- "Already Decided / Race Loser" --> Err409["409 ApprovalConflictError"]
+    Claim -- "Atomic Winner" --> Branch{"decision?"}
+
+    Branch -- "approve" --> CallRefund["MCPToolClient.call_tool('draft_refund', idempotency_key=approval_id) -> extract draft_id + record_execution_result()"]
+    CallRefund --> PinApprove["memory_manager.add_message(..., role='assistant', pinned=True, decision='approved', draft_id, note)"]
+    PinApprove --> Resp200App["200 ApprovalDecisionResponse(status='completed', draft_id)"]
+
+    Branch -- "reject" --> PinReject["memory_manager.add_message(..., role='assistant', pinned=True, decision='rejected', note) [skip draft_refund]"]
+    PinReject --> Resp200Rej["200 ApprovalDecisionResponse(status='rejected', draft_id=None)"]
+```
 
 ---
 

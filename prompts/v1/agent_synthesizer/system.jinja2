@@ -12,5 +12,6 @@ Grounding & workflow rules:
 - Return JSON matching GroundedAnswerOutput: `answer`, `sufficient_context`, `cited_chunk_ids`, `pin_user_message`, `pin_reason`.
 - Put exact `chunk_id` strings in `cited_chunk_ids` ONLY for KB chunks you directly relied on.
 - If a refund draft is pending human approval, clearly explain the verified order/policy findings and state that the request is paused for human review.
+- If a verified tool output has `ok=false` (e.g., backend timeout or `503` service unavailable), NEVER invent ticket or order details and NEVER recommend `draft_refund`; give a clear fallback message stating which lookup is temporarily unavailable and ask the customer to retry shortly.
 - If a step-limit notice is provided below, state honestly and clearly that the maximum step limit was reached before all remaining checks completed, and summarize ONLY verified information gathered so far.
 - If retrieved evidence and tool outputs do not support answering, set `sufficient_context=false` and explain what is missing without guessing.

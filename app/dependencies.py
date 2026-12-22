@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable
@@ -18,9 +19,13 @@ from agent.approvals import (
     PostgresApprovalStore,
 )
 from core.config import get_settings
+from gateway.budgets import BudgetTracker
+from gateway.circuit_breaker import CircuitBreaker
 from gateway.embedding import EmbeddingService
 from gateway.llm import LLMProviderManager
 from gateway.observability import get_logger, safe_log
+from gateway.traces import InMemoryTraceStore, PostgresTraceStore, TraceStoreProtocol
+from guardrails import GuardrailService
 from ingest.pipeline import IngestionPipeline
 from mcp_server.client import MCPToolClient
 from memory.in_memory_store import InMemorySessionStore
@@ -31,6 +36,8 @@ from rag.service import RAGChatService
 from retrieval.pgvector_store import PGVectorStoreAdapter
 from retrieval.reranker import CrossEncoderReranker
 from retrieval.service import RetrievalService
+
+from .rate_limit import TenantRateLimiter
 
 _logger = get_logger("atlas.app.dependencies")
 
@@ -53,6 +60,11 @@ class RuntimeOverrides:
     approval_store: ApprovalStoreProtocol | None = None
     approval_service: ApprovalService | None = None
     agent_runtime: AgentRuntime | None = None
+    guardrail_service: GuardrailService | None = None
+    rate_limiter: TenantRateLimiter | None = None
+    budget_tracker: BudgetTracker | None = None
+    trace_store: TraceStoreProtocol | None = None
+    circuit_breaker: CircuitBreaker | None = None
     db_health_check: Callable[[], bool | Awaitable[bool]] | None = None
 
 
@@ -102,7 +114,14 @@ async def initialize_app_state(fastapi_app: FastAPI) -> None:
     )
     settings = get_settings()
 
-    active_llm = overrides.llm_service or LLMProviderManager()
+    active_circuit_breaker = overrides.circuit_breaker or CircuitBreaker()
+    active_budget_tracker = overrides.budget_tracker or BudgetTracker()
+    active_llm = overrides.llm_service or LLMProviderManager(
+        circuit_breaker=active_circuit_breaker,
+        budget_tracker=active_budget_tracker,
+    )
+    active_guardrails = overrides.guardrail_service or GuardrailService()
+    active_rate_limiter = overrides.rate_limiter or TenantRateLimiter()
 
     active_vector_store = overrides.vector_store
     if active_vector_store is None and (
@@ -134,6 +153,16 @@ async def initialize_app_state(fastapi_app: FastAPI) -> None:
         "Approval store",
     )
 
+    active_trace_store: TraceStoreProtocol = overrides.trace_store or (
+        PostgresTraceStore(connection_string=settings.database_url)
+        if isinstance(active_session_store, PostgresSessionStore)
+        else InMemoryTraceStore(export_path=settings.trace_export_path)
+    )
+    await _init_store_schema(
+        active_trace_store if isinstance(active_trace_store, PostgresTraceStore) else None,
+        "Trace store",
+    )
+
     active_embedding_service: EmbeddingService | None = None
     if overrides.retrieval_service is None or overrides.ingestion_pipeline is None:
         with contextlib.suppress(Exception):
@@ -142,6 +171,9 @@ async def initialize_app_state(fastapi_app: FastAPI) -> None:
     active_retrieval = overrides.retrieval_service
     if active_retrieval is None and active_vector_store is not None:
         reranker = CrossEncoderReranker() if settings.enable_reranking else None
+        if reranker is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(reranker.warm_up)
         active_retrieval = RetrievalService(
             store=active_vector_store,
             embedding_service=active_embedding_service,
@@ -194,6 +226,11 @@ async def initialize_app_state(fastapi_app: FastAPI) -> None:
     fastapi_app.state.approval_store = active_approval_store
     fastapi_app.state.approval_service = active_approval_service
     fastapi_app.state.agent_runtime = active_agent_runtime
+    fastapi_app.state.guardrail_service = active_guardrails
+    fastapi_app.state.rate_limiter = active_rate_limiter
+    fastapi_app.state.budget_tracker = active_budget_tracker
+    fastapi_app.state.trace_store = active_trace_store
+    fastapi_app.state.circuit_breaker = active_circuit_breaker
     fastapi_app.state.rag_service = (
         RAGChatService(
             retrieval_service=active_retrieval,

@@ -267,6 +267,58 @@ class ApprovalConflictError(ApprovalError):
         self.current_status = current_status
 
 
+class GuardrailViolationError(AtlasError):
+    """Raised when input or output fails safety/policy guardrail checks."""
+
+    def __init__(
+        self,
+        message: str = "Request blocked by safety guardrails.",
+        *,
+        category: str = "policy",
+    ) -> None:
+        super().__init__(message, retryable=False)
+        self.category = category
+
+
+class BudgetExceededError(AtlasError):
+    """Raised when request, per-tenant daily, global daily, or project spend caps are exceeded."""
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        scope: str = "request",
+        spent_usd: float = 0.0,
+        limit_usd: float = 0.0,
+    ) -> None:
+        super().__init__(
+            message
+            or f"Spend cap exceeded for scope '{scope}' (spent=${spent_usd:.6f}, limit=${limit_usd:.6f}).",
+            retryable=False,
+        )
+        self.scope = scope
+        self.spent_usd = spent_usd
+        self.limit_usd = limit_usd
+
+
+class RateLimitExceededError(AtlasError):
+    """Raised when a tenant exceeds its configured requests-per-minute quota."""
+
+    def __init__(
+        self,
+        tenant_id: str,
+        *,
+        retry_after_seconds: float = 1.0,
+        message: str | None = None,
+    ) -> None:
+        super().__init__(
+            message or f"Rate limit exceeded for tenant '{tenant_id}'.",
+            retryable=True,
+        )
+        self.tenant_id = tenant_id
+        self.retry_after_seconds = max(0.1, float(retry_after_seconds))
+
+
 __all__ = [
     "AgentCapExceededError",
     "AgentError",
@@ -274,10 +326,12 @@ __all__ = [
     "ApprovalError",
     "ApprovalNotFoundError",
     "AtlasError",
+    "BudgetExceededError",
     "EmbeddingDimensionError",
     "EmbeddingError",
     "EmbeddingProviderError",
     "EmbeddingTimeoutError",
+    "GuardrailViolationError",
     "IncompatibleEmbeddingError",
     "IngestionError",
     "LLMError",
@@ -286,6 +340,7 @@ __all__ = [
     "LLMValidationError",
     "MemoryError",
     "MemoryValidationError",
+    "RateLimitExceededError",
     "RetrievalError",
     "RetrievalTimeoutError",
     "TenantIsolationError",

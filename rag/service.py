@@ -399,6 +399,7 @@ class RAGChatService:
             stream=False,
         )
         is_compacted = updated_state.compacted_count > prev_compactions
+        usage = getattr(llm_resp, "usage", None)
         return ChatResponse(
             request_id=request_id,
             tenant_id=tenant_id,
@@ -406,6 +407,13 @@ class RAGChatService:
             answer=cleaned_answer,
             citations=citations,
             abstained=abstained,
+            tokens_used=int(getattr(usage, "total_tokens", 0) or 0),
+            prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
+            completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
+            cost_usd=float(getattr(usage, "cost_usd", 0.0) or 0.0),
+            model=str(getattr(llm_resp, "model", "") or ""),
+            provider=str(getattr(llm_resp, "provider", "") or ""),
+            fallback_used=bool(getattr(llm_resp, "fallback_used", False)),
             session_summary=updated_state.summary,
             compacted=is_compacted,
             session_compacted=is_compacted,
@@ -565,6 +573,7 @@ class RAGChatService:
                 stream=True,
             )
             is_compacted = updated_state.compacted_count > prev_compactions
+            stream_usage = getattr(self.llm_service, "last_stream_usage", None)
             done_payload = ChatResponse(
                 request_id=request_id,
                 tenant_id=tenant_id,
@@ -572,6 +581,12 @@ class RAGChatService:
                 answer=cleaned_answer,
                 citations=citations,
                 abstained=abstained,
+                tokens_used=int(getattr(stream_usage, "total_tokens", 0) or 0),
+                prompt_tokens=int(getattr(stream_usage, "prompt_tokens", 0) or 0),
+                completion_tokens=int(getattr(stream_usage, "completion_tokens", 0) or 0),
+                cost_usd=float(getattr(stream_usage, "cost_usd", 0.0) or 0.0),
+                model=str(getattr(self.llm_service, "model", "") or ""),
+                provider=str(getattr(self.llm_service, "default_provider", "") or ""),
                 session_summary=updated_state.summary,
                 compacted=is_compacted,
                 session_compacted=is_compacted,

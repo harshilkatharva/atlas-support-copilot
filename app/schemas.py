@@ -66,7 +66,13 @@ class ChatResponse(BaseModel):
     reflection: Any = None
     step_count: int = 0
     tokens_used: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
     cost_usd: float = 0.0
+    model: str = ""
+    provider: str = ""
+    fallback_used: bool = False
+    guardrail_triggered: bool = False
     session_summary: str = ""
     compacted: bool = False
     session_compacted: bool = False

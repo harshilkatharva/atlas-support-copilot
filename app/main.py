@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,7 +17,10 @@ from core.config import get_settings
 from gateway.exceptions import (
     ApprovalConflictError,
     ApprovalNotFoundError,
+    BudgetExceededError,
+    GuardrailViolationError,
     MemoryValidationError,
+    RateLimitExceededError,
     TenantIsolationError,
     ToolValidationError,
 )
@@ -33,6 +37,7 @@ from .routes import (
     approvals_router,
     chat_router,
     ingest_router,
+    observability_router,
     sessions_router,
     system_router,
 )
@@ -113,6 +118,47 @@ def _register_middleware_and_handlers(fastapi_app: FastAPI) -> None:
             content={"detail": str(exc) or "Invalid tool arguments."},
         )
 
+    @fastapi_app.exception_handler(BudgetExceededError)
+    async def _budget_exceeded_handler(
+        request: Request,
+        exc: BudgetExceededError,
+    ) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={
+                "detail": str(exc) or "Configured spend budget exceeded.",
+                "scope": exc.scope,
+            },
+        )
+
+    @fastapi_app.exception_handler(RateLimitExceededError)
+    async def _rate_limit_handler(
+        request: Request,
+        exc: RateLimitExceededError,
+    ) -> JSONResponse:
+        del request
+        retry_after = str(max(1, math.ceil(exc.retry_after_seconds)))
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": retry_after},
+            content={"detail": str(exc) or "Tenant rate limit exceeded."},
+        )
+
+    @fastapi_app.exception_handler(GuardrailViolationError)
+    async def _guardrail_handler(
+        request: Request,
+        exc: GuardrailViolationError,
+    ) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "detail": str(exc) or "Request blocked by safety guardrails.",
+                "category": exc.category,
+            },
+        )
+
 
 def create_app(
     *,
@@ -148,7 +194,14 @@ def create_app(
     _register_middleware_and_handlers(fastapi_app)
     configure_logging(level=get_settings().log_level)
     install_health_log_filter()
-    for router in (system_router, ingest_router, chat_router, approvals_router, sessions_router):
+    for router in (
+        system_router,
+        ingest_router,
+        chat_router,
+        approvals_router,
+        observability_router,
+        sessions_router,
+    ):
         fastapi_app.include_router(router)
 
     return fastapi_app

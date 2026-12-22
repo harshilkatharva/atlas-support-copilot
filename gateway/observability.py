@@ -133,6 +133,16 @@ class ObservabilityEvent(StrEnum):
     APPROVAL_CREATED = "approval_created"
     APPROVAL_DECIDED = "approval_decided"
 
+    # Guardrails, Resilience, Budgets & Tracing events
+    GUARDRAIL_INPUT_BLOCKED = "guardrail_input_blocked"
+    GUARDRAIL_OUTPUT_REDACTED = "guardrail_output_redacted"
+    CIRCUIT_BREAKER_OPEN = "circuit_breaker_open"
+    CIRCUIT_BREAKER_CLOSED = "circuit_breaker_closed"
+    LLM_FALLBACK_USED = "llm_fallback_used"
+    BUDGET_EXCEEDED = "budget_exceeded"
+    RATE_LIMIT_EXCEEDED = "rate_limit_exceeded"
+    REQUEST_TRACE_RECORDED = "request_trace_recorded"
+
 
 def is_sensitive_key(key: str) -> bool:
     """Return True if the metadata key may contain credentials or connection secrets."""

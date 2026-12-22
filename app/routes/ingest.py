@@ -12,6 +12,7 @@ from ingest.pipeline import IngestionPipeline
 
 from ..auth import resolve_tenant_context, verify_body_tenant
 from ..dependencies import ensure_initialized
+from ..rate_limit import TenantRateLimiter
 from ..schemas import IngestRequest, IngestResponse
 
 router = APIRouter()
@@ -53,6 +54,9 @@ async def ingest_documents(
 ) -> IngestResponse:
     """Ingest tenant-scoped KB documents from disk into pgvector."""
     target_tenant = _resolve_ingest_tenant(body, request)
+    limiter: TenantRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    if limiter is not None and target_tenant != "all":
+        limiter.check(target_tenant)
     pipeline: IngestionPipeline | None = getattr(request.app.state, "ingestion_pipeline", None)
     if pipeline is None:
         raise HTTPException(

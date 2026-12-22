@@ -72,6 +72,26 @@ function updateSummary(summary, compactionCount = 0) {
   }
 }
 
+async function loadPendingApprovals(tenantId, sessionId) {
+  try {
+    const resp = await fetch(
+      `/approvals?session_id=${encodeURIComponent(sessionId)}`,
+      { headers: { "X-Tenant-ID": tenantId } },
+    );
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const pending = Array.isArray(data.approvals) ? data.approvals : [];
+    if (pending.length > 0) {
+      showApprovalPanel(pending[0]);
+    } else {
+      approvalPanel.classList.add("hidde2n");
+      activeApprovalId = null;
+    }
+  } catch {
+    // Ignore transient poll errors on UI refresh
+  }
+}
+
 async function loadHistory() {
   const tenantId = tenantSelect.value;
   const sessionId = sessionInput.value.trim() || "session-1";
@@ -91,6 +111,7 @@ async function loadHistory() {
       appendMessage(msg.role, msg.content);
     }
   }
+  await loadPendingApprovals(tenantId, sessionId);
 }
 
 function showApprovalPanel(payload) {
@@ -100,6 +121,7 @@ function showApprovalPanel(payload) {
   approvalIdBadge.textContent = activeApprovalId;
   approvalDetails.textContent = JSON.stringify(payload, null, 2);
   approvalPanel.classList.remove("hidden");
+  approvalPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 async function submitApprovalDecision(decision) {
@@ -119,9 +141,18 @@ async function submitApprovalDecision(decision) {
     }),
   });
   const data = await resp.json();
+  if (!resp.ok) {
+    appendMessage("assistant", `Approval error (${resp.status}): ${data.detail || JSON.stringify(data)}`);
+    return;
+  }
   approvalPanel.classList.add("hidden");
   activeApprovalId = null;
-  appendMessage("assistant", data.answer || JSON.stringify(data));
+  const draftPart = data.draft_id ? `, draft_id=${data.draft_id}` : "";
+  appendMessage(
+    "assistant",
+    data.answer ||
+      `Approval ${data.decision} (${data.status}${draftPart}) by ${data.reviewer_id}: ${data.description}`,
+  );
 }
 
 async function sendStreamingQuery(query) {
@@ -187,6 +218,9 @@ async function sendStreamingQuery(query) {
               if (parsed.answer) {
                 assistantView.body.textContent = parsed.answer;
               }
+              if (parsed.status === "awaiting_approval" && parsed.pending_action) {
+                showApprovalPanel(parsed.pending_action);
+              }
               if (Array.isArray(parsed.citations) && parsed.citations.length > 0) {
                 renderCitations(assistantView.citationsBox, parsed.citations);
               }
@@ -194,7 +228,7 @@ async function sendStreamingQuery(query) {
                 updateSummary(parsed.session_summary, parsed.compacted ? 1 : 0);
               }
             } else if (eventName === "error") {
-              assistantView.body.textContent = `Error: ${parsed.message || rawData}`;
+              assistantView.body.textContent = `Error: ${parsed.detail || parsed.message || rawData}`;
             }
           }
           eventName = "message";

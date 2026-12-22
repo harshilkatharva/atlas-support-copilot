@@ -10,6 +10,7 @@ from agent.approvals import ApprovalDecisionRequest, ApprovalDecisionResponse, A
 
 from ..auth import TenantContext, resolve_tenant_context, verify_body_tenant
 from ..dependencies import ensure_initialized
+from ..rate_limit import enforce_tenant_rate_limit
 
 router = APIRouter()
 
@@ -47,6 +48,7 @@ async def decide_approval(
     request: Request,
     ctx: Annotated[TenantContext, Depends(resolve_tenant_context)],
     _: Annotated[None, Depends(ensure_initialized)],
+    __: Annotated[None, Depends(enforce_tenant_rate_limit)],
 ) -> ApprovalDecisionResponse:
     """Atomically approve or reject a pending refund-draft checkpoint."""
     target_tenant = verify_body_tenant(ctx, body.tenant_id)

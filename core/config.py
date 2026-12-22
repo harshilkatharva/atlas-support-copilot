@@ -65,6 +65,18 @@ class Settings(BaseSettings):
     session_summary_max_tokens: int = 600
     prompt_version: str = "v1"
 
+    # --- Guardrails, Reliability, Budgets & Observability ---
+    max_input_chars: int = 4000
+    circuit_breaker_failure_threshold: int = 3
+    circuit_breaker_recovery_seconds: float = 30.0
+    max_request_budget_usd: float = 0.05
+    tenant_daily_budget_usd: float = 2.00
+    daily_spend_cap_usd: float = 5.00
+    project_spend_hard_cap_usd: float = 25.00
+    tenant_rpm_limit: int = 60
+    tenant_burst_limit: int = 10
+    trace_export_path: str | None = None
+
     # --- Infrastructure & Multi-Tenancy ---
     log_level: str = "INFO"
     database_url: str = "postgresql+psycopg://atlas:atlas@postgres:5432/atlas"

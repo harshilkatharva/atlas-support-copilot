@@ -41,6 +41,7 @@ class LLMResponse(BaseModel):
     latency_ms: float = 0.0
     finish_reason: str | None = None
     parsed: Any = None
+    fallback_used: bool = False
     raw_metadata: dict[str, Any] = Field(default_factory=dict)
 
 

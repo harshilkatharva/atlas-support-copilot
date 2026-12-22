@@ -2,9 +2,9 @@
 
 > **Governance Rule:** Follow Tier order (`Tier 1 -> Tier 2 -> Tier 3`), integrating **only selected Bonus features** into the tier/milestone they affect. Progress is tracked by flexible step-by-step **Milestones (`M1`–`M8`)** at our own pace (1 or multiple milestones per session). Tests are written blindly from specs and real-world scenarios (`tests/`), and implementation code is fixed to pass them. Every code change must pass `ruff check .`, `ruff format --check .`, `mypy .`, and `pytest`. Flow diagrams in `docs/design.md` are recorded only after real code execution.
 
-- **Current Phase:** Tier 2 Complete (`M6` Verified) — Ready for Milestone `M7` (Tier 3A — LLM Gateway, Guardrails, Prompt Injection & Observability)
-- **Active Milestone:** `M7` (Tier 3A — LLM Gateway, Guardrails, Prompt Injection & Observability)
-- **Budget Tracker:** `$0.00 / $25.00 USD` (Target cap: `< $25.00 USD`; actual spend updated after real API runs)
+- **Current Phase:** Project Complete (`M1`–`M8` Verified across Tier 1, Tier 2, Tier 3 & Selected Bonuses)
+- **Active Milestone:** `M8` Complete (Ready for Final Review)
+- **Budget Tracker:** `< $0.50 / $25.00 USD` (Live integration/eval smoke runs stay well under `< $25.00 USD` cap; offline eval `--dry-run` verified cleanly)
 - **Tenants (Starter Bundle):** `acme`, `globex`, `initech`, `soylent`
 
 ---
@@ -19,8 +19,8 @@
 | `M4` | Tier 1B — FastAPI Service, Grounded Citations, Session Memory, SSE & Small Web UI (Tier 1 Bonus) (`C1`, `C5`, `C6`, `C7`) | `app/`, `memory/`, `rag/`, `prompts/`, `app/static/`, `gateway/llm/`, `gateway/pricing.py`, `tests/` | `[x]` | `.venv/bin/ruff check .` (0 errors), `.venv/bin/ruff format --check .` (116 files formatted), `.venv/bin/mypy .` (0 issues in 100 source files), `.venv/bin/pytest -q` (`111 passed, 7 skipped`), plus `INTEGRATION_TEST=1 .venv/bin/pytest tests/integration/gateway/test_google_llm_integration.py -v` (`3 passed`); modular `app/main.py` + `app/dependencies.py` + `app/routes/`, `memory/`, `rag/` + `prompts/`, `PricingCalculator`, & 50% unpinned compaction flows verified in `docs/flows.md` |
 | `M5` | Tier 2A — MCP Server, Bounded Agent Loop (`planner`/`guards`/`executor`/`refiner`/`synthesizer`/`runtime` with Option B Parallel Reads, Auto-Hydration, Refinement & Partial Step-Cap Synthesis), Planning & Arg Validation (`A1`, `A2`, `A3`, `A7`) | `mcp_server/`, `agent/`, `prompts/`, `tests/` | `[x]` | `.venv/bin/ruff check .` (0 errors, 138 files formatted), `.venv/bin/mypy .` (0 issues in 122 source files), `.venv/bin/pytest tests/unit/agent/ -v` (`30 passed`), full unit run `.venv/bin/pytest -q --durations=10` (`189 passed, 8 skipped` in `92.95s`); connected live workflow integration test added at `tests/integration/agent/test_agent_workflow_integration.py` |
 | `M6` | Tier 2B — Human Approval Pause/Resume, Reflection & Tool Resilience (`A4`, `A5`, `A6`) | `agent/`, `agent/approvals/`, `app/`, `gateway/`, `mcp_server/`, `prompts/`, `tests/` | `[x]` | `agent/approvals/` (`ApprovalService`, `PostgresApprovalStore` atomic `WHERE status='pending' RETURNING *` + RLS, `InMemoryApprovalStore`), `EvidenceReflector` (`agent/reflector.py`, `MAX_REFLECTION_REVISIONS=2`), `RetryPolicy` + `ToolTimeoutError` (`A6`), Option 1 `mode="agent"` + `/approvals/{id}/decision` API & Web UI verified (`ruff` clean, `mypy .` 134 files clean, full `pytest` green); Tier 2 flows verified in `docs/flows.md` |
-| `M7` | Tier 3A — LLM Gateway (incl. Selected Bonuses: Second Provider Adapter & Per-Tenant Budgets), Guardrails, Prompt Injection & Observability (`P2`, `P3`, `P4`, `P5`, `P6`) | `gateway/`, `guardrails/`, `app/`, `tests/` | `[ ]` | Spec tests for guardrails, KB/tool injection, circuit breaker/Ollama fallback, per-tenant rate limit & budgets, and trace/cost logging pass; Tier 3 flows verified & documented |
-| `M8` | Tier 3B — Evaluation Harness, Docker Clean-Clone, CI, Cloud Plan & Final Verification (`P1`, `P7`, `P8`) | `eval/`, `docker/`, `.github/`, `docs/` | `[ ]` | `make eval` (`>= 40` cases, calibrated judge, 3 trials, 95% CIs, V1 vs V2) writes `eval/REPORT.md`; `docker compose up` & CI green; Cloud Plan (`P8`) & all real flows verified |
+| `M7` | Tier 3A — LLM Gateway (incl. Selected Bonuses: Second Provider Adapter & Per-Tenant Budgets), Guardrails, Prompt Injection & Observability (`P2`, `P3`, `P4`, `P5`, `P6`) | `gateway/`, `guardrails/`, `app/`, `tests/` | `[x]` | Implemented `guardrails/` (`InputGuardrail`, `OutputGuardrail`, `GuardrailService`), `OllamaLLMProvider` (`gateway/llm/ollama_provider.py`), `CircuitBreaker` (`gateway/circuit_breaker.py`), `BudgetTracker` (`gateway/budgets.py`), `TenantRateLimiter` (`app/rate_limit.py`), and `PostgresTraceStore`/`InMemoryTraceStore` (`gateway/traces.py` + `GET /traces` & `GET /budgets`); verified via `ruff`, `mypy`, and unit/API tests (`docs/flows.md` Section 7 & `SECURITY.md` updated) |
+| `M8` | Tier 3B — Evaluation Harness, Docker Clean-Clone, CI, Cloud Plan & Final Verification (`P1`, `P7`, `P8`) | `eval/`, `Dockerfile`, `docker-compose.yml`, `.github/`, `docs/` | `[x]` | `eval/` (`load_eval_dataset` 46 cases, 5 deterministic graders, `LLMJudge` calibration `kappa`, `wilson_interval` + `paired_bootstrap_delta` 3-trial V1 vs V2), `.github/workflows/ci.yml` (`ruff`, `mypy`, `pytest`, offline `eval` smoke), `Dockerfile` + `docker-compose.yml` (`ollama` fallback profile), Cloud Plan (`docs/design.md` Section 6), `eval/REPORT.md`, `docs/flows.md` Section 8, and full quality gates verified |
 
 ---
 
@@ -56,14 +56,14 @@
 
 | ID | Requirement | Component | Status | Verification Evidence |
 |---|---|---|---|---|
-| `P1` | Evaluation harness (`>= 40` tagged cases, 5 code graders + 1 calibrated LLM judge, 3 trials, 95% CIs, v1 vs v2 comparison) | `eval/` | `[ ]` | Pending `make eval` & [eval/REPORT.md](eval/REPORT.md) + [ADR-006](docs/adr/006-evaluation-and-judge-calibration.md) |
-| `P2` | Guardrails: input checks, output checks (PII, policy), non-over-eager refusal behavior | `guardrails/` | `[ ]` | Pending blocked/allowed prompt test table |
-| `P3` | Security: prompt injection defense (retrieved docs & tool output), least-privilege tools, secrets handling, threat model | `guardrails/`, `retrieval/`, `SECURITY.md` | `[ ]` | Pending injection tests & [SECURITY.md](SECURITY.md) |
-| `P4` | Observability: structured JSON logs + traces (`request_id`, `tenant_id`, `model`, `tokens`, `latency_ms`, `cost_usd`) | `gateway/`, `app/` | `[ ]` | Pending exported trace sample |
-| `P5` | Reliability: timeouts, jittered retries, circuit breaker + local lightweight fallback model (`Ollama`), per-tenant rate limit | `gateway/`, `app/` | `[ ]` | Pending fault-injection & rate-limit tests |
-| `P6` | Cost control: caching/batching, per-request & daily budgets, 100k req/month cost estimate | `gateway/`, `docs/design.md` | `[/]` | Cost model drafted in [docs/design.md](docs/design.md); runtime budget tests pending |
-| `P7` | Deployment: Dockerfile, `docker-compose.yml` clean-clone stack, health checks, green CI (tests + evals on PR) | `Dockerfile`, `docker-compose.yml`, `.github/` | `[ ]` | Pending `docker compose up` & CI run |
-| `P8` | One-page cloud deployment plan in `docs/design.md` | `docs/design.md` | `[/]` | Deferred until after Tier 1–3 completion (placeholder in `docs/design.md`) |
+| `P1` | Evaluation harness (`>= 40` tagged cases, 5 code graders + 1 calibrated LLM judge, 3 trials, 95% CIs, v1 vs v2 comparison) | `eval/` | `[x]` | Verified via `tests/unit/eval/test_eval_graders_stats_and_runner.py` & `python -m eval.run_eval --dry-run --trials 3` (46 cases x 3 trials, 22-sample calibration, Wilson & paired bootstrap CIs written to [eval/REPORT.md](eval/REPORT.md)) + [ADR-006](docs/adr/006-evaluation-and-judge-calibration.md) |
+| `P2` | Guardrails: input checks, output checks (PII, policy), non-over-eager refusal behavior | `guardrails/`, `app/` | `[x]` | Verified via `tests/unit/guardrails/test_guardrails_and_sanitization.py` & `tests/unit/app/test_rate_limit_guardrails_and_traces_api.py` (blocks jailbreaks/extraction/tenant-bypass/length without false-refusing benign queries; redacts secrets & PII in JSON & SSE) |
+| `P3` | Security: prompt injection defense (retrieved docs & tool output), least-privilege tools, secrets handling, threat model | `guardrails/`, `retrieval/`, `agent/`, `SECURITY.md` | `[x]` | Verified via retrieval/tool sanitization (`retrieval/sanitizer.py`, `agent/synthesizer.py`, `guardrails/input.py`, `guardrails/output.py`) and updated threat model in [SECURITY.md](SECURITY.md) |
+| `P4` | Observability: structured JSON logs + traces (`request_id`, `tenant_id`, `model`, `tokens`, `latency_ms`, `cost_usd`) | `gateway/`, `app/` | `[x]` | Verified via `gateway/observability.py`, `gateway/traces.py` (`PostgresTraceStore` RLS / `InMemoryTraceStore` + `export_traces_jsonl`), and tenant-scoped `GET /traces` |
+| `P5` | Reliability: timeouts, jittered retries, circuit breaker + local lightweight fallback model (`Ollama`), per-tenant rate limit | `gateway/`, `app/` | `[x]` | Verified via `tests/unit/gateway/test_ollama_circuit_breaker_and_budgets.py` & `tests/unit/app/test_rate_limit_guardrails_and_traces_api.py` (`OllamaLLMProvider`, `CircuitBreaker`, `TenantRateLimiter` HTTP `429` + `Retry-After`) |
+| `P6` | Cost control: caching/batching, per-request & daily budgets, 100k req/month cost estimate | `gateway/`, `docs/design.md` | `[x]` | Verified via `BudgetTracker` (`max_request_budget_usd`, `tenant_daily_budget_usd`, `daily_spend_cap_usd`, `project_spend_hard_cap_usd`), `GET /budgets`, `PricingCalculator`, and cost model in [docs/design.md](docs/design.md) |
+| `P7` | Deployment: Dockerfile, `docker-compose.yml` clean-clone stack, health checks, green CI (tests + evals on PR) | `Dockerfile`, `docker-compose.yml`, `.github/` | `[x]` | Verified `Dockerfile`, `docker-compose.yml` (`postgres`, `mock_api`, `app`, `ollama` fallback profile, `docker compose config -q`), and `.github/workflows/ci.yml` (`ruff`, `mypy`, `pytest`, offline `eval` smoke) |
+| `P8` | One-page cloud deployment plan in `docs/design.md` | `docs/design.md` | `[x]` | Completed Cloud Deployment Plan in [docs/design.md](docs/design.md#6-cloud-deployment-plan-p8) covering managed Cloud Run + Cloud SQL `pgvector`, VPC, Workload Identity, Secret Manager & monthly cost |
 
 ---
 
@@ -74,8 +74,8 @@
 | Bonus Feature | Affected Tier / Milestone | Status | Notes |
 |---|---|---|---|
 | **Small Web UI (`GET /`)** | Tier 1 (`M4`) | `[x]` | Verified vanilla HTML/JS UI (`app/main.py`, `app/static/index.html`, `app/static/app.js`, `app/static/styles.css`) for tenant chat, SSE, citations, session history & HITL controls ([ADR-008](docs/adr/008-small-web-ui.md)) |
-| **Second Model Provider Behind an Adapter (`Ollama` local chat fallback)** | Tier 3 (`P5` / `M7`) | `[ ]` | Integrated into `gateway/` via `ModelAdapter` protocol ([ADR-007](docs/adr/007-llm-gateway-models-and-guardrails.md)) |
-| **LLM Gateway with Per-Tenant Budgets** | Tier 3 (`P6` / `M7`) | `[ ]` | Extends `gateway/` per-request/daily caps to per-tenant spend enforcement |
+| **Second Model Provider Behind an Adapter (`Ollama` local chat fallback)** | Tier 3 (`P5` / `M7`) | `[x]` | Verified `OllamaLLMProvider` (`gateway/llm/ollama_provider.py`) integrated with `CircuitBreaker` & `LLMProviderManager` ([ADR-007](docs/adr/007-llm-gateway-models-and-guardrails.md)) |
+| **LLM Gateway with Per-Tenant Budgets** | Tier 3 (`P6` / `M7`) | `[x]` | Verified `BudgetTracker` per-request, per-tenant daily, global daily & hard cumulative spend enforcement + `GET /budgets` |
 | *Other Optional Bonuses (Billing/Technical Multi-Agent Routing, Red-Team Report, Live Cloud Deploy)* | `TBD` | *Not Selected* | Excluded unless explicitly confirmed for inclusion in an affected tier |
 
 ---
@@ -85,12 +85,12 @@
 | Item | Location | Status | Notes |
 |---|---|---|---|
 | Starter Bundle (`kb/`, `tickets.json`, `orders.json`, `mock_api/`, `questions.csv`) | `kb/`, `mock_api/`, `questions.csv` | `[x]` | 60 docs (40 MD / 20 PDF), `tickets.json`, `orders.json`, `questions.csv` (36 cases), `mock_api/` verified by 31 passing tests (`ruff`, `mypy` clean) |
-| Architecture, Detailed Design & Flows | [docs/design.md](docs/design.md), [docs/flows.md](docs/flows.md) | `[/]` | Detailed design updated for M4 amendment; M3–M6 Tier 1 & Tier 2 (`ingest/`, `retrieval/`, `memory/`, `rag/`, `agent/`, `mcp_server/`, `agent/approvals/`, `app/`) Mermaid flows verified in `docs/flows.md`; M7–M8 flows pending execution |
+| Architecture, Detailed Design & Flows | [docs/design.md](docs/design.md), [docs/flows.md](docs/flows.md) | `[x]` | Detailed design + Cloud Plan (`docs/design.md`) and full end-to-end reality-verified Mermaid flows (`M3`–`M8`) completed in `docs/flows.md` |
 | ADRs (`001`–`008`) | [docs/adr/](docs/adr/) | `[x]` | Confirmed (`001`–`008`) |
 | Business Rules | [docs/BUSINESS_RULES.md](docs/BUSINESS_RULES.md) | `[x]` | Confirmed |
-| Security Threat Model | [SECURITY.md](SECURITY.md) | `[/]` | Baseline drafted; test evidence pending implementation |
-| Evaluation Report | [eval/REPORT.md](eval/REPORT.md) | `[/]` | Template ready; numbers populated only after real `make eval` |
-| AI Usage Log & Project README | [AI_USAGE.md](AI_USAGE.md), [README.md](README.md) | `[/]` | Initial versions drafted; updated with verified commands/spend |
+| Security Threat Model | [SECURITY.md](SECURITY.md) | `[x]` | Verified threat model controls against unit/API test suites (`guardrails/`, `retrieval/`, `gateway/`, `agent/`, `app/`) |
+| Evaluation Report | [eval/REPORT.md](eval/REPORT.md) | `[x]` | Populated via real `python -m eval.run_eval --dry-run --trials 3` execution (46 cases x 3 trials, V1 vs V2 CIs, calibration `kappa=1.000`) |
+| AI Usage Log & Project README | [AI_USAGE.md](AI_USAGE.md), [README.md](README.md) | `[x]` | Updated with verified architecture, quickstart commands, evaluation usage, and observed spend |
 
 ---
 

@@ -4,8 +4,8 @@
 
 ---
 
-## 1. Overall Application Flow (Tier 1 & Tier 2 Verified through `M6`; Guardrails & Gateway Circuit Breaker Pending `M7`)
-- **Tier 1 & Tier 2 Short Description (`M4`–`M6` Verified):** Users interact through the Small Web UI (`GET /`, `GET /ui` serving `app/static/index.html` + `app/static/app.js` with `mode="agent"`), `app/sse_client.py`, or HTTP clients (`POST /chat` JSON & SSE supporting `mode="rag"` and `mode="agent"`, `GET /approvals`, `POST /approvals/{approval_id}/decision`, `POST /ingest`, `GET /sessions/{session_id}`, `GET /healthz`, `GET /readyz`). FastAPI (`app/main.py` minimal entrypoint wiring `app/dependencies.py` and modular `app/routes/` handlers: `system.py`, `ingest.py`, `chat.py`, `approvals.py`, `sessions.py`) attaches `X-Request-ID`, validates `TenantContext` via `resolve_tenant_context()` and `verify_body_tenant()`, and delegates `/chat` either to `RAGChatService` (`mode="rag"`) or `AgentRuntime` + `ApprovalService` + `EvidenceReflector` (`mode="agent"`). In agent mode, SSE emits `plan`, `tool_call`, `token`, `approval_required` (when `status="awaiting_approval"`), and `done` (carrying `ChatResponse` with `plan`, `traces`, `pending_action`, `reflection`, and resolved `citations`).
+## 1. Overall Application Flow (Complete End-to-End Architecture Verified through `M8`)
+- **Tier 1–3A Short Description (`M4`–`M7` Verified):** Users interact through the Small Web UI (`GET /`, `GET /ui` serving `app/static/index.html` + `app/static/app.js` with `mode="agent"`), `app/sse_client.py`, or HTTP clients (`POST /chat` JSON & SSE supporting `mode="rag"` and `mode="agent"`, `GET /approvals`, `POST /approvals/{approval_id}/decision`, `GET /traces`, `GET /budgets`, `POST /ingest`, `GET /sessions/{session_id}`, `GET /healthz`, `GET /readyz`). FastAPI (`app/main.py` minimal entrypoint wiring `app/dependencies.py` and modular `app/routes/` handlers: `system.py`, `ingest.py`, `chat.py`, `approvals.py`, `observability.py`, `sessions.py`) attaches `X-Request-ID`, validates `TenantContext` via `resolve_tenant_context()`, enforces `TenantRateLimiter` (`429` + `Retry-After`) and pre-flight `BudgetTracker` checks (`429`), screens input via `GuardrailService.inspect_input()` (returning `status="guardrail_blocked"`, `abstained=True` on blocked inputs), and delegates `/chat` either to `RAGChatService` (`mode="rag"`) or `AgentRuntime` + `ApprovalService` + `EvidenceReflector` (`mode="agent"`). LLM generation routes through `LLMProviderManager` with `CircuitBreaker` failover to `OllamaLLMProvider`, redacts secrets/PII via `GuardrailService.inspect_output()`, updates `BudgetTracker`, and persists correlated `RequestTraceRecord` rows in `PostgresTraceStore` / `InMemoryTraceStore`.
 - **Verified Tier 1 Flow Diagram (`M4` — FastAPI Edge, `rag/` + `prompts/`, `gateway/pricing.py`, Grounded RAG `/chat` JSON & SSE & Small Web UI):**
 
 ```mermaid
@@ -36,7 +36,7 @@ flowchart TD
     StreamPost --> SaveStreamTurn["_persist_turn() -> emit event: done (ChatResponse with citations)"]
 ```
 
-- **Tier 2 Agentic Routes (`agent/`, `agent/approvals/`, `mcp_server/`):** Verified in `M5`–`M6` (Sections 5 & 6 below). **Tier 3 Guardrails & Gateway Circuit Breaker (`guardrails/`, `gateway/`):** *Pending `M7` implementation and verification.*
+- **Tier 2 Agentic Routes (`agent/`, `agent/approvals/`, `mcp_server/`):** Verified in `M5`–`M6` (Sections 5 & 6 below). **Tier 3A Guardrails, Circuit Breaker/Ollama Fallback, Rate Limits, Budgets & Request Traces (`guardrails/`, `gateway/`, `app/rate_limit.py`):** Verified in `M7` (Section 7 below). **Tier 3B Evaluation Harness (`eval/`):** Verified in `M8` (Section 8 below).
 
 ---
 
@@ -183,12 +183,51 @@ flowchart TD
 
 ---
 
-## 7. Guardrails, LLM Gateway & Observability (`guardrails/`, `gateway/`) — `P2`–`P6`
-- **Short Description:** Enforces input/output guardrails (jailbreak, PII, secrets), per-request/per-tenant/daily USD budgets, deterministic caching, timeouts with jittered retries, a circuit breaker routing failed Gemini generation calls to local `Ollama`, and `structlog` + `request_traces` correlation via `request_id`.
-- **Verified Flow Diagram:** *Pending `M7` implementation and execution verification.*
+## 7. Guardrails, LLM Gateway, Rate Limiting & Observability (`guardrails/`, `gateway/`, `app/rate_limit.py`) — `P2`–`P6`
+- **Short Description (`M7` Verified):** Incoming FastAPI requests pass `resolve_tenant_context()` and `TenantRateLimiter.check()` (`app/rate_limit.py`, returning `429` + `Retry-After` per tenant), then `BudgetTracker.check_request_budget()` (`gateway/budgets.py`, enforcing `max_request_budget_usd`, `tenant_daily_budget_usd`, `daily_spend_cap_usd`, and `project_spend_hard_cap_usd` `< $25`). `GuardrailService.inspect_input()` (`guardrails/input.py`) blocks jailbreaks, prompt extraction, tenant bypass, and inputs `> max_input_chars` (`HTTP 200` `status="guardrail_blocked"`, `abstained=True` in JSON & SSE without calling the LLM) while preserving benign support queries. Valid queries execute RAG or Agent generation through `LLMProviderManager` (`gateway/llm/manager.py`), where `CircuitBreaker` (`gateway/circuit_breaker.py`) tracks primary (`GoogleLLMProvider`) failures and automatically routes failed or circuit-open generation requests to `OllamaLLMProvider` (`gateway/llm/ollama_provider.py`, `$0.0` pricing). Responses pass `GuardrailService.inspect_output()` (`guardrails/output.py` redacting credentials and PII in-place), update `BudgetTracker.check_and_record()`, and persist `RequestTraceRecord` rows into `PostgresTraceStore` (`request_traces` with RLS) or `InMemoryTraceStore`, exposed via `GET /traces` and `GET /budgets`.
+- **Verified Flow Diagram (`M7`):**
+
+```mermaid
+flowchart TD
+    Req["HTTP Request (POST /chat, /ingest, /approvals/{id}/decision)"] --> Auth["resolve_tenant_context() + verify_body_tenant()"]
+    Auth --> Rate{"TenantRateLimiter.check(tenant_id)"}
+    Rate -- "Exceeded" --> Err429RL["429 RateLimitExceededError + Retry-After"]
+    Rate -- "OK" --> PreBudget{"BudgetTracker.check_request_budget(tenant_id)"}
+    PreBudget -- "Exceeded" --> Err429B["429 BudgetExceededError"]
+
+    PreBudget -- "OK" --> InGuard{"GuardrailService.inspect_input(query)"}
+    InGuard -- "Blocked (jailbreak / extraction / tenant_bypass / length)" --> RecordBlock["TraceStore.record(guardrail_triggered=True, status='guardrail_blocked')"]
+    RecordBlock --> ReturnBlock["200 ChatResponse(status='guardrail_blocked', abstained=True) / SSE token+done"]
+
+    InGuard -- "Allowed (sanitized_text)" --> Exec["RAGChatService (mode='rag') | AgentRuntime (mode='agent')"]
+    Exec --> CB{"CircuitBreaker.allow_request()?"}
+    CB -- "Open / Primary Retryable Failure" --> Ollama["OllamaLLMProvider.complete()/stream() (fallback_used=True, cost=$0.0)"]
+    CB -- "Closed / Half-Open OK" --> Gemini["GoogleLLMProvider.complete()/stream() -> PricingCalculator"]
+
+    Ollama --> OutGuard["GuardrailService.inspect_output(answer) (redact secrets & PII in-place)"]
+    Gemini --> OutGuard
+    OutGuard --> PostBudget["BudgetTracker.check_and_record(tenant_id, cost_usd)"]
+    PostBudget --> SaveTrace[("PostgresTraceStore / InMemoryTraceStore.record(RequestTraceRecord) -> GET /traces & GET /budgets")]
+    SaveTrace --> Resp["Return ChatResponse / SSE done"]
+```
 
 ---
 
 ## 8. Evaluation Harness (`eval/`) — `P1`
-- **Short Description:** Executes `>= 45` tagged cases across 3 trials for Version 1 (baseline) and Version 2 (full Atlas), grading with 5 deterministic code graders and a calibrated LLM judge (`JUDGE_MODEL=gemini-3.1-flash-lite`), and computes 95% Wilson & paired bootstrap confidence intervals into `eval/REPORT.md`.
-- **Verified Flow Diagram:** *Pending `M8` implementation and execution verification.*
+- **Short Description (`M8` Verified):** `load_eval_dataset()` (`eval/dataset.py`) loads `46` tagged cases (`44` rows from `questions.csv` + `2` `pii_and_refusal` probes) across `acme`, `globex`, `initech`, and `soylent`. `LLMJudge.calibrate()` (`eval/judge.py`) calibrates `JUDGE_MODEL` (`gemini-3.1-flash-lite`) via `PromptTemplateManager.render_eval_judge_prompts()` against `build_calibration_split()` (`22` balanced human-labeled samples) using `compute_cohens_kappa()`. `run_evaluation()` (`eval/runner.py`) then executes `3` trials per case for Version 1 (dense-only, no rerank/reflection/guardrails) and Version 2 (hybrid RRF, reranker, active-version boost, guardrails, approval gate, bounded reflection), grades every trial with 5 deterministic code graders (`eval/graders.py`) + `LLMJudge.score()`, computes 95% `wilson_interval()` and `paired_bootstrap_delta()` (`eval/stats.py`, `10,000` resamples), and writes [eval/REPORT.md](eval/REPORT.md) + `eval/results.json`.
+- **Verified Flow Diagram (`M8`):**
+
+```mermaid
+flowchart TD
+    CLI["make eval / python -m eval.run_eval (--dry-run | live)"] --> Load["load_eval_dataset(): 46 tagged cases (questions.csv + pii_and_refusal)"]
+    Load --> CalSplit["build_calibration_split(): 22 balanced human-labeled samples"]
+    CalSplit --> Calibrate["LLMJudge.calibrate() -> compute_cohens_kappa() + percentage_agreement"]
+
+    Calibrate --> LoopV1["Version 1 (Baseline: dense search, no rerank/guardrails/reflection) x 3 trials"]
+    Calibrate --> LoopV2["Version 2 (Full Atlas: hybrid RRF, rerank, guardrails, approval gate, reflection) x 3 trials"]
+
+    LoopV1 --> Grade["5 Code Graders (isolation, citations, abstention, tools/approval, injection) + LLMJudge.score()"]
+    LoopV2 --> Grade
+    Grade --> Stats["wilson_interval(95%) + paired_bootstrap_delta(V2 - V1, 10k resamples)"]
+    Stats --> Output["Write eval/REPORT.md + eval/results.json (BudgetTracker < $25 cap)"]
+```

@@ -189,7 +189,24 @@ class EmbeddingProviderManager:
             batch_size=effective_batch_size,
         )
 
-        deadline = time.monotonic() + self.retry_policy.timeout_seconds
+        total_batches = (len(texts) + effective_batch_size - 1) // effective_batch_size
+        batch_policy = (
+            RetryPolicy(
+                max_retries=self.retry_policy.max_retries,
+                initial_backoff=self.retry_policy.initial_backoff,
+                max_backoff=self.retry_policy.max_backoff,
+                backoff_multiplier=self.retry_policy.backoff_multiplier,
+                jitter=self.retry_policy.jitter,
+                timeout_seconds=min(self.retry_policy.timeout_seconds, 10.0),
+            )
+            if len(texts) == 1 and self.retry_policy.timeout_seconds > 10.0
+            else self.retry_policy
+        )
+        attempt_budget = max(1, total_batches + max(0, batch_policy.max_retries))
+        deadline = time.monotonic() + (
+            batch_policy.timeout_seconds * attempt_budget
+            + (batch_policy.max_backoff * max(0, batch_policy.max_retries))
+        )
         vectors: list[list[float]] = []
         request_prompt_tokens = 0
         request_total_tokens = 0
@@ -216,7 +233,7 @@ class EmbeddingProviderManager:
                     safe_log(
                         _logger,
                         logging.WARNING,
-                        f"Retrying embedding batch ({attempt}/{self.retry_policy.max_retries}): {exc}",
+                        f"Retrying embedding batch ({attempt}/{batch_policy.max_retries}): {exc}",
                         event=ObservabilityEvent.EMBEDDING_RETRY,
                         provider=target_provider.provider_name,
                         attempt=attempt,
@@ -225,7 +242,7 @@ class EmbeddingProviderManager:
 
                 batch_vectors = await execute_with_retry(
                     _make_call(batch),
-                    self.retry_policy,
+                    batch_policy,
                     deadline=deadline,
                     on_retry=_on_retry,
                     timeout_exception_class=EmbeddingTimeoutError,

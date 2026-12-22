@@ -72,6 +72,9 @@ class LLMProviderManager:
         self.providers: dict[str, LLMProvider] = {}
         self.default_provider: str | None = default_provider
 
+        raw_pref = settings.llm_provider.strip().lower()
+        preferred = "google" if raw_pref in {"gemini", "google"} else raw_pref
+
         if providers is not None:
             for name, prov in providers.items():
                 self.register_provider(name, prov)
@@ -87,12 +90,18 @@ class LLMProviderManager:
                 self.default_provider = prov_name
         elif not self.providers:
             self._init_default_providers()
+            if preferred in self.providers:
+                self.default_provider = preferred
 
         if self.default_provider is None:
             self.default_provider = (
-                "google"
-                if "google" in self.providers
-                else next(iter(self.providers), settings.llm_provider)
+                preferred
+                if preferred in self.providers
+                else (
+                    "google"
+                    if "google" in self.providers
+                    else next(iter(self.providers), preferred or "google")
+                )
             )
 
         self.retry_policy = retry_policy or RetryPolicy(

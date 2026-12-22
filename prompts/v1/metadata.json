@@ -13,6 +13,8 @@
     "agent_synthesizer/system.jinja2",
     "agent_synthesizer/user.jinja2",
     "agent_reflector/system.jinja2",
-    "agent_reflector/user.jinja2"
+    "agent_reflector/user.jinja2",
+    "eval_judge/system.jinja2",
+    "eval_judge/user.jinja2"
   ]
 }

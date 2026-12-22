@@ -269,5 +269,31 @@ class PromptTemplateManager:
         )
         return system_content, user_content
 
+    def render_eval_judge_prompts(
+        self,
+        *,
+        tenant_id: str,
+        question: str,
+        expected_answer_note: str,
+        candidate_answer: str,
+        evidence_text: str = "",
+        version: str | None = None,
+    ) -> tuple[str, str]:
+        """Render and return `(system_prompt, user_prompt)` for evaluation judging."""
+        system_content = self.render_template(
+            "eval_judge/system.jinja2",
+            version=version,
+            tenant_id=tenant_id,
+        )
+        user_content = self.render_template(
+            "eval_judge/user.jinja2",
+            version=version,
+            question=question,
+            expected_answer_note=expected_answer_note,
+            candidate_answer=candidate_answer,
+            evidence_text=evidence_text,
+        )
+        return system_content, user_content
+
 
 __all__ = ["PromptTemplateManager"]

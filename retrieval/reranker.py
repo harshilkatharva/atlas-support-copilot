@@ -34,6 +34,10 @@ class CrossEncoderReranker:
         self._model = CrossEncoder(self.model_name, max_length=self.max_length)
         return self._model
 
+    def warm_up(self) -> None:
+        """Eagerly load the CrossEncoder weights so the first user query stays fast."""
+        self._load_model()
+
     def _predict_sync(self, pairs: list[tuple[str, str]]) -> list[float]:
         model = self._load_model()
         raw_scores = model.predict(

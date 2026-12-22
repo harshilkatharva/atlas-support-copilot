@@ -37,3 +37,6 @@ jobs:
 
       - name: Run pytest
         run: .venv/bin/pytest -q
+
+      - name: Run offline evaluation harness smoke check
+        run: .venv/bin/python -m eval.run_eval --dry-run --limit 10 --trials 3 --report-path /tmp/eval_ci_report.md --json-path /tmp/eval_ci_results.json

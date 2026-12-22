@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any, Literal
 
@@ -17,6 +18,10 @@ from retrieval.models import RetrievalQuery, RetrievalResult
 
 _logger = get_logger("atlas.agent.executor")
 _PARALLEL_READ_ACTIONS = frozenset({"retrieve_kb", "call_mcp_tool"})
+_HISTORICAL_QUERY_RE = re.compile(
+    r"\b(?:legacy|archive|superseded|historical|earlier|older|previous\s+policy|v1(?:\.0)?|2025)\b",
+    re.IGNORECASE,
+)
 
 _ToolOutcome = tuple[
     str,
@@ -132,12 +137,15 @@ class StepExecutor:
     ) -> None:
         """Run a tenant-scoped KB search, deduplicate chunks, and record an `ACT` trace."""
         resolved_query = (kb_query or state.query).strip()
+        effective_superseded = include_superseded or bool(
+            _HISTORICAL_QUERY_RE.search(state.query) or _HISTORICAL_QUERY_RE.search(resolved_query)
+        )
         q, results, degraded, latency_ms = await self._run_retrieve_kb_io(
             state.tenant_id,
             resolved_query,
             top_k=top_k,
             search_mode=search_mode,
-            include_superseded=include_superseded,
+            include_superseded=effective_superseded,
         )
         self._record_retrieve_kb_result(state, q, results, degraded, latency_ms)
 
@@ -149,10 +157,18 @@ class StepExecutor:
         tool_args: dict[str, Any],
     ) -> _ToolOutcome:
         step_start = time.monotonic()
+        if isinstance(tool_args, dict):
+            normalized_args = dict(tool_args)
+            if "tenant_id" not in normalized_args:
+                normalized_args["tenant_id"] = state.tenant_id
+            if tool_name == "draft_refund":
+                normalized_args.pop("idempotency_key", None)
+        else:
+            normalized_args = tool_args
         try:
             validated = validate_tool_arguments(
                 tool_name,
-                tool_args,
+                normalized_args,
                 expected_tenant_id=state.tenant_id,
             )
         except ToolValidationError as err:

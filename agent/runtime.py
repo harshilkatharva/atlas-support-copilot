@@ -506,6 +506,7 @@ class AgentRuntime:
         if early is not None:
             return early
 
+        skip_planned_approvals = False
         if self._should_refine(state, plan):
             early = await self._run_refine_phase(
                 state,
@@ -518,18 +519,38 @@ class AgentRuntime:
             )
             if early is not None:
                 return early
+            refine_traces = [t for t in state.traces if t.state == "REFINE" and t.action == "done"]
+            if refine_traces:
+                rationale = (refine_traces[-1].detail or "").lower()
+                if any(
+                    marker in rationale
+                    for marker in (
+                        "ineligible",
+                        "not eligible",
+                        "decline",
+                        "prohibit",
+                        "already refunded",
+                        "exceed",
+                        "do not draft",
+                        "cannot",
+                        "disputed",
+                        "blocked",
+                    )
+                ):
+                    skip_planned_approvals = True
 
-        early = await self._execute_planned_approvals(
-            state,
-            approval_batches,
-            session_state=session_state,
-            run_start=run_start,
-            top_k=top_k,
-            search_mode=search_mode,
-            include_superseded=include_superseded,
-        )
-        if early is not None:
-            return early
+        if not skip_planned_approvals:
+            early = await self._execute_planned_approvals(
+                state,
+                approval_batches,
+                session_state=session_state,
+                run_start=run_start,
+                top_k=top_k,
+                search_mode=search_mode,
+                include_superseded=include_superseded,
+            )
+            if early is not None:
+                return early
 
         return await self._synthesize_and_finalize(
             state,

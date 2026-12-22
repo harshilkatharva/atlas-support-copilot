@@ -76,10 +76,15 @@ class OllamaLLMProvider:
         ]
         if response_schema is not None:
             schema_json = json.dumps(response_schema.model_json_schema())
+            field_hints = ", ".join(response_schema.model_fields.keys())
             serialized_msgs = [
                 {
                     "role": "system",
-                    "content": (f"Return strictly valid JSON matching this schema: {schema_json}"),
+                    "content": (
+                        f"Return ONLY a single flat JSON data object with top-level keys [{field_hints}] "
+                        f"matching this schema (never wrap fields inside 'properties' or repeat schema "
+                        f"metadata like 'title'/'type'/'required'): {schema_json}"
+                    ),
                 },
                 *serialized_msgs,
             ]
@@ -108,6 +113,41 @@ class OllamaLLMProvider:
         if isinstance(msg, dict) and msg.get("content") is not None:
             return str(msg["content"])
         return str(first.get("text") or "")
+
+    @staticmethod
+    def _parse_structured_content(
+        raw_text: str,
+        response_schema: type[BaseModel],
+    ) -> tuple[BaseModel, str]:
+        cleaned = raw_text.strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+                cleaned = "\n".join(lines[1:-1]).strip()
+
+        try:
+            return response_schema.model_validate_json(cleaned), raw_text
+        except (ValidationError, ValueError) as first_err:
+            try:
+                decoded = json.loads(cleaned)
+            except (json.JSONDecodeError, ValueError) as json_err:
+                raise LLMValidationError(
+                    f"Ollama structured output validation failed for {response_schema.__name__}: {first_err}"
+                ) from json_err
+
+            if isinstance(decoded, dict):
+                for wrapper_key in ("properties", "data", response_schema.__name__):
+                    wrapped = decoded.get(wrapper_key)
+                    if isinstance(wrapped, dict):
+                        try:
+                            parsed = response_schema.model_validate(wrapped)
+                            return parsed, parsed.model_dump_json()
+                        except (ValidationError, ValueError):
+                            pass
+
+            raise LLMValidationError(
+                f"Ollama structured output validation failed for {response_schema.__name__}: {first_err}"
+            ) from first_err
 
     def _extract_usage(self, data: dict[str, Any], target_model: str) -> LLMUsage:
         raw_usage = data.get("usage")
@@ -164,12 +204,7 @@ class OllamaLLMProvider:
         raw_text = self._extract_content(data if isinstance(data, dict) else {})
         parsed_obj: Any = None
         if response_schema is not None:
-            try:
-                parsed_obj = response_schema.model_validate_json(raw_text)
-            except (ValidationError, ValueError) as err:
-                raise LLMValidationError(
-                    f"Ollama structured output validation failed for {response_schema.__name__}: {err}"
-                ) from err
+            parsed_obj, raw_text = self._parse_structured_content(raw_text, response_schema)
 
         usage = self._extract_usage(data if isinstance(data, dict) else {}, target_model)
         latency_ms = round((time.perf_counter() - start) * 1000, 2)

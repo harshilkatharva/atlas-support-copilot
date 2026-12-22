@@ -494,56 +494,64 @@ class PGVectorStoreAdapter:
         include_superseded: bool = False,
         doc_type: str | None = None,
     ) -> list[RetrievalResult]:
-        """Search Postgres tsvector index using websearch_to_tsquery with tenant pre-filtering."""
+        """Search Postgres tsvector index using websearch_to_tsquery with OR-token fallback."""
         clean_tenant = self._validate_tenant_id(tenant_id)
         if top_k <= 0 or not query.strip():
             return []
 
-        where_clauses: list[str] = []
-        params: list[Any] = [query]
+        def _build_query_and_params(tsquery_expr: str) -> tuple[str, tuple[Any, ...]]:
+            where_clauses: list[str] = []
+            params: list[Any] = [query]
 
-        if self.enforce_tenant_filter:
-            where_clauses.append("tenant_id = %s")
-            params.append(clean_tenant)
+            if self.enforce_tenant_filter:
+                where_clauses.append("tenant_id = %s")
+                params.append(clean_tenant)
 
-        if not include_superseded:
-            where_clauses.append("status = %s")
-            params.append("active")
+            if not include_superseded:
+                where_clauses.append("status = %s")
+                params.append("active")
 
-        if doc_type is not None:
-            where_clauses.append("doc_type = %s")
-            params.append(doc_type)
+            if doc_type is not None:
+                where_clauses.append("doc_type = %s")
+                params.append(doc_type)
 
-        where_clauses.append("tsv @@ websearch_to_tsquery('english', %s)")
-        params.append(query)
-        params.append(top_k)
+            where_clauses.append(f"tsv @@ {tsquery_expr}")
+            params.append(query)
+            params.append(top_k)
+            where_sql = f"WHERE {' AND '.join(where_clauses)}"
+            sql = f"""
+                SELECT
+                    chunk_id,
+                    doc_id,
+                    tenant_id,
+                    source_path,
+                    section,
+                    version,
+                    effective_date,
+                    status,
+                    content,
+                    metadata,
+                    ts_rank_cd(tsv, {tsquery_expr}) AS keyword_score
+                FROM kb_chunks
+                {where_sql}
+                ORDER BY keyword_score DESC
+                LIMIT %s
+            """
+            return sql, tuple(params)
 
-        where_sql = f"WHERE {' AND '.join(where_clauses)}"
-
-        sql = f"""
-            SELECT
-                chunk_id,
-                doc_id,
-                tenant_id,
-                source_path,
-                section,
-                version,
-                effective_date,
-                status,
-                content,
-                metadata,
-                ts_rank_cd(tsv, websearch_to_tsquery('english', %s)) AS keyword_score
-            FROM kb_chunks
-            {where_sql}
-            ORDER BY keyword_score DESC
-            LIMIT %s
-        """
+        strict_sql, strict_params = _build_query_and_params("websearch_to_tsquery('english', %s)")
+        or_sql, or_params = _build_query_and_params(
+            "replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery"
+        )
 
         try:
             async with self._get_connection() as conn, conn.cursor() as cur:
                 await self._set_tenant_context(cur, clean_tenant)
-                await cur.execute(sql, tuple(params))
+                await cur.execute(strict_sql, strict_params)
                 rows = await cur.fetchall()
+                if not rows:
+                    await cur.execute(or_sql, or_params)
+                    rows = await cur.fetchall()
             return self._rows_to_results(rows, round_score=True)
         except Exception as err:
             self._handle_db_error(err, "search_keyword")

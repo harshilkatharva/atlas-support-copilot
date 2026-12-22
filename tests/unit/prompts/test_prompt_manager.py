@@ -90,6 +90,19 @@ def test_prompt_manager_loads_repo_v1_metadata_and_renders_builtin_templates() -
     assert isinstance(refl_sys, str) and refl_sys.strip()
     assert "Yes, ORD-1042 is eligible within 14 days." in refl_user
 
+    judge_sys, judge_user = manager.render_eval_judge_prompts(
+        tenant_id="acme",
+        question="What is Acme's active refund window?",
+        expected_answer_note="14 calendar days and <= 100 compute hours.",
+        candidate_answer="Acme offers a 14-calendar-day refund window with <= 100 compute hours.",
+        evidence_text="acme-refund-v2: 14 calendar days and <= 100 compute hours.",
+    )
+    assert isinstance(judge_sys, str) and judge_sys.strip()
+    assert isinstance(judge_user, str) and judge_user.strip()
+    assert "faithfulness" in judge_sys.lower() or "faithfulness" in judge_user.lower()
+    assert "14 calendar days" in judge_user
+    assert "Acme offers a 14-calendar-day refund window" in judge_user
+
 
 def test_prompt_manager_strict_undefined_missing_template_and_versioning(tmp_path: Path) -> None:
     """PromptTemplateManager enforces Jinja2 StrictUndefined, FileNotFoundError, and version selection."""

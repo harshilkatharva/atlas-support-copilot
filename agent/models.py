@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from app.schemas import Citation
 from retrieval.models import RetrievalResult
+
+
+def _none_to_empty_dict(value: Any) -> Any:
+    return {} if value is None else value
+
+
+def _none_to_empty_list(value: Any) -> Any:
+    return [] if value is None else value
+
+
+_NonNullDict = Annotated[dict[str, Any], BeforeValidator(_none_to_empty_dict)]
+_NonNullStrList = Annotated[list[str], BeforeValidator(_none_to_empty_list)]
 
 
 class PlanStep(BaseModel):
@@ -17,7 +29,7 @@ class PlanStep(BaseModel):
     action: Literal["retrieve_kb", "call_mcp_tool", "request_approval", "ask_user", "synthesize"]
     rationale: str = ""
     tool_name: str | None = None
-    tool_args: dict[str, Any] = Field(default_factory=dict)
+    tool_args: _NonNullDict = Field(default_factory=dict)
     kb_query: str | None = None
     parallel_group: int | None = None
     question: str | None = None
@@ -44,7 +56,7 @@ class NextStepDecision(BaseModel):
     rationale: str = ""
     kb_query: str | None = None
     tool_name: str | None = None
-    tool_args: dict[str, Any] = Field(default_factory=dict)
+    tool_args: _NonNullDict = Field(default_factory=dict)
     question: str | None = None
 
 
@@ -76,9 +88,9 @@ class ReflectionVerdict(BaseModel):
     """Structured verdict produced by bounded evidence reflection."""
 
     passed: bool
-    issues: list[str] = Field(default_factory=list)
+    issues: _NonNullStrList = Field(default_factory=list)
     revised_answer: str | None = None
-    cited_chunk_ids: list[str] = Field(default_factory=list)
+    cited_chunk_ids: _NonNullStrList = Field(default_factory=list)
     should_abstain: bool = False
 
 

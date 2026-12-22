@@ -10,6 +10,7 @@ from agent.models import AgentState, AgentStepTrace, ReflectionTrace, Reflection
 from agent.synthesizer import AnswerSynthesizer
 from app.schemas import Citation
 from core.config import get_settings
+from gateway.exceptions import LLMError
 from gateway.observability import ObservabilityEvent, get_logger, safe_log
 from memory.models import SessionState
 from prompts.manager import PromptTemplateManager
@@ -95,10 +96,33 @@ class EvidenceReflector:
                 ChatMessage(role="system", content=messages[0]["content"]),
                 ChatMessage(role="user", content=messages[1]["content"]),
             ]
-            llm_resp = await self.llm_service.complete(
-                chat_messages,
-                response_schema=ReflectionVerdict,
-            )
+            try:
+                llm_resp = await self.llm_service.complete(
+                    chat_messages,
+                    response_schema=ReflectionVerdict,
+                )
+            except LLMError as err:
+                elapsed_ms = round((time.monotonic() - step_start) * 1000, 2)
+                safe_log(
+                    _logger,
+                    logging.WARNING,
+                    f"Evidence reflection skipped due to LLM error: {err}",
+                    event=ObservabilityEvent.AGENT_REFLECTION,
+                    request_id=state.request_id,
+                    tenant_id=state.tenant_id,
+                )
+                state.traces.append(
+                    AgentStepTrace(
+                        step_number=len(state.traces) + 1,
+                        state="REFLECT",
+                        action="reflect",
+                        detail=f"Evidence reflection skipped on LLM error: {err}",
+                        tokens_used=0,
+                        latency_ms=elapsed_ms,
+                        success=False,
+                    )
+                )
+                break
             state.tokens_used += llm_resp.usage.total_tokens
             state.cost_usd += llm_resp.usage.cost_usd
 

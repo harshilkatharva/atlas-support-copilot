@@ -46,6 +46,9 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://atlas:atlas@postgres:5432/atlas}
       MOCK_API_URL: ${MOCK_API_URL:-http://mock_api:8001}
+      FALLBACK_PROVIDER: ${FALLBACK_PROVIDER:-ollama}
+      FALLBACK_BASE_URL: ${FALLBACK_BASE_URL:-http://ollama:11434/v1}
+      FALLBACK_MODEL: ${FALLBACK_MODEL:-qwen2.5:3b}
       RERANKER_PROVIDER: ${RERANKER_PROVIDER:-local}
       RERANKER_MODEL: ${RERANKER_MODEL:-cross-encoder/ms-marco-MiniLM-L-6-v2}
     ports:
@@ -61,5 +64,14 @@ services:
       timeout: 5s
       retries: 5
 
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["fallback"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
 volumes:
   atlas_pgdata:
+  ollama_data:

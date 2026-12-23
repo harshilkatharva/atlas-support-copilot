@@ -127,6 +127,14 @@ def is_retryable_error(error: Exception) -> bool:
     ):
         return False
 
+    err_str = str(error).lower()
+    if "requestsperday" in err_str or "requests per day" in err_str or "perday" in err_str:
+        return False
+
+    err_str = str(error).lower()
+    if "requestsperday" in err_str or "requests per day" in err_str or "perday" in err_str:
+        return False
+
     status_code = getattr(error, "status_code", None) or getattr(
         getattr(error, "response", None), "status_code", None
     )
@@ -141,7 +149,6 @@ def is_retryable_error(error: Exception) -> bool:
         except (ValueError, TypeError):
             pass
 
-    err_str = str(error).lower()
     for perm in PERMANENT_ERROR_CODES:
         if perm in err_str:
             return False

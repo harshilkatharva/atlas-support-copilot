@@ -84,7 +84,7 @@ async function loadPendingApprovals(tenantId, sessionId) {
     if (pending.length > 0) {
       showApprovalPanel(pending[0]);
     } else {
-      approvalPanel.classList.add("hidde2n");
+      approvalPanel.classList.add("hidden");
       activeApprovalId = null;
     }
   } catch {

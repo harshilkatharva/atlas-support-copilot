@@ -33,14 +33,19 @@ def _collect_tool_names(
             name_str = str(t_name).strip()
             seen_all.add(name_str)
             state_str = str(_attr_or_get(trace, "state") or "").upper()
-            if state_str != "APPROVAL_GATE":
+            action_str = str(_attr_or_get(trace, "action") or "").lower()
+            is_non_exec = state_str in {"APPROVAL_GATE", "PLAN", "ERROR"} or (
+                state_str == "REFINE" and action_str == "request_approval"
+            )
+            if not is_non_exec:
                 executed_tools.add(name_str)
     for out in tool_outputs:
         t_name = out.get("tool") or out.get("tool_name")
         if t_name:
             name_str = str(t_name).strip()
             seen_all.add(name_str)
-            executed_tools.add(name_str)
+            if out.get("ok", True) is not False:
+                executed_tools.add(name_str)
     return seen_all, executed_tools
 
 

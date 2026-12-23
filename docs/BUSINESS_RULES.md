@@ -6,7 +6,7 @@ This document defines the domain rules and non-negotiable system invariants for 
 
 ## 1. Multi-Tenant Isolation Rules (`C4`, `P3`)
 1. **Registered Tenants (Starter Bundle):** `acme`, `globex`, `initech`, `soylent` (canonical lowercase tenant slugs; production design supports ~40 business tenants).
-2. **Mandatory Tenant Context:** Every `/chat`, `/ingest`, `/approvals/{id}/decision`, retrieval query, session read/write, and MCP tool call MUST carry a validated `tenant_id`.
+2. **Mandatory Tenant Context:** Every `/chat`, `/ingest`, `/approvals`, `/approvals/{id}/decision`, `/sessions/{id}`, `/traces`, `/budgets`, retrieval query, session read/write, and MCP tool call MUST carry a validated `tenant_id`.
 3. **Zero Cross-Tenant Data Access:**
    - Vector + FTS queries MUST filter by `tenant_id` inside SQL before ranking (`WHERE tenant_id = :tenant_id`), reinforced by optional Postgres Row-Level Security (`RLS`).
    - Session memory, approval checkpoints, and `mock_api` lookups (`/tickets/{id}`, `/orders/{id}`, `/refunds/draft`) MUST reject cross-tenant resource IDs with `404 Not Found` or `403 Forbidden` (never returning another tenant's payload).
@@ -48,7 +48,7 @@ This document defines the domain rules and non-negotiable system invariants for 
 3. **Single-Execution Idempotency & Decision Feedback to Session:**
    - Resuming via `POST /approvals/{approval_id}/decision` MUST atomically transition `pending -> approved | rejected` (`WHERE status = 'pending'`) so duplicate approvals cannot draft duplicate refunds.
    - `draft_refund` MUST send an `idempotency_key` tied to `approval_id` to `mock_api`.
-   - On **both `approve` and `reject`**, the human decision (`approved` | `rejected`), `reviewer_id`, and reviewer `description` (`comment`) MUST be returned back to the originating `session_id` (persisted as a `pinned=True` session message in Postgres `messages` so it survives subsequent compaction, and included in the `/approvals/{approval_id}/decision` response payload).
+   - On **both `approve` and `reject`**, the human decision (`approved` | `rejected`), `reviewer_id`, and reviewer `description` (`comment`) MUST be returned back to the originating `session_id` (persisted as a `pinned=True` assistant message in Postgres `chat_messages` via `memory/postgres_store.py`, surviving subsequent compaction, and returned in `ApprovalDecisionResponse` with `approval_id`, `tenant_id`, `session_id`, `status`, `decision`, `reviewer_id`, `description`, `draft_id`, `tool_output`, and `decided_at`).
 4. **Validated Arguments (`A7`):**
    - All tool arguments MUST pass strict Pydantic v2 validation (positive `amount_usd`, valid tenant-scoped `order_id`, non-empty `reason`) before approval checkpoint creation or execution.
 
@@ -68,6 +68,6 @@ This document defines the domain rules and non-negotiable system invariants for 
    - Retrieved KB chunks and tool outputs are strictly untrusted data wrapped in isolation delimiters; instructions embedded inside documents or tickets MUST NEVER trigger tool calls or override system policy.
    - Output guardrail scans for unauthorized PII/secrets leakage while avoiding over-eager refusal of legitimate support queries.
 4. **Reliability & Cost Controls (`P5`, `P6`):**
-   - Per-tenant rate limit enforced at the FastAPI layer (config-driven RPM/burst).
-   - `gateway/` enforces per-request USD budget, daily project spend cap (total project dev/eval spend `< $25.00 USD`), circuit breaker, jittered retries, and automatic fallback from primary Gemini (`CHAT_MODEL` via `.env`) to the lightweight local Ollama model (`FALLBACK_MODEL` via `.env`) for generation.
+   - Per-tenant rate limit enforced at the FastAPI layer via `TenantRateLimiter` (`TENANT_RPM_LIMIT` / `TENANT_BURST_LIMIT`, config defaults `60` RPM / `10` burst).
+   - `gateway/` enforces `BudgetTracker` caps (`max_request_budget_usd`, `tenant_daily_budget_usd`, `daily_spend_cap_usd`, and `project_spend_hard_cap_usd < $25.00 USD`), `CircuitBreaker` (`circuit_breaker_failure_threshold=3`, `circuit_breaker_recovery_seconds=30.0`), jittered retries, and automatic fallback from primary Gemini (`CHAT_MODEL` via `.env`) to the lightweight local Ollama model (`OllamaLLMProvider` / `FALLBACK_MODEL` via `.env`) for generation.
    - Embeddings use the configured Gemini embedding model only (no local embedding fallback, preventing vector-space mismatch).

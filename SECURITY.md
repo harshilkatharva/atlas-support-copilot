@@ -8,12 +8,12 @@ This document defines the security threat model, planned/implemented controls, v
 
 ## 1. Assets & Trust Boundaries
 - **Protected Assets:**
-  - Per-tenant KB documents (`kb_chunks`), session histories (`messages`), and approval records (`approval_requests`).
+  - Per-tenant KB documents (`kb_documents`, `kb_chunks`), session histories (`chat_sessions`, `chat_messages`), approval records (`approval_requests`), and observability traces (`request_traces`).
   - Customer ticket/order data and refund drafting capability (`mock_api` / MCP `draft_refund`).
   - Model provider credentials (`GEMINI_API_KEY`) and database credentials in `.env`.
 - **Trust Boundaries:**
   1. **Client -> FastAPI Edge (`app/`):** Untrusted user input; requires `TenantContext` (`X-Tenant-ID`) and rate limiting.
-  2. **Database & Retrieval (`retrieval/` -> Postgres):** Strict SQL tenant isolation (`WHERE tenant_id = :tenant_id` + optional RLS).
+  2. **Database & Retrieval (`retrieval/`, `memory/`, `agent/approvals/`, `gateway/traces.py` -> Postgres):** Strict SQL tenant isolation (`WHERE tenant_id = %s` / `:tenant_id` + Postgres Row-Level Security `RLS`).
   3. **Untrusted Data -> LLM Prompt:** Retrieved KB chunks and `mock_api` tool outputs may contain adversarial prompt injections.
   4. **Agent -> State-Changing Tools (`mcp_server/`):** `draft_refund` cannot execute without Pydantic validation + Postgres human approval checkpoint.
 
@@ -42,7 +42,7 @@ This document defines the security threat model, planned/implemented controls, v
 ## 4. Explicit Security Gaps & Out-of-Scope Items
 The following controls are **not** implemented in this local Docker Compose build and are documented intentionally:
 1. **Full IdP / OIDC JWT Verification:** Tenant identity relies on `X-Tenant-ID` (+ optional API key mapping) rather than external OAuth2/OIDC signed JWTs from an enterprise IdP.
-2. **Service-to-Service mTLS:** Internal traffic between `app`, `mcp_server`, `mock_api`, `ollama`, and `postgres` runs over a private Docker Compose network without mutual TLS certificates.
+2. **Service-to-Service mTLS:** `mcp_server` runs in-process over `MockAPIClient` -> `mock_api`, while internal HTTP/DB traffic between `app`, `mock_api`, `ollama`, and `postgres` runs over a private Docker Compose network without mutual TLS certificates.
 3. **Malware Scanning & Arbitrary Upload Formats:** `ingest/parser.py` uses **Docling** (`DocumentConverter`) for layout/table/OCR parsing of `.pdf` files alongside `.md` frontmatter parsing ([ADR-001](docs/adr/001-parsing-chunking-and-kb-versioning.md)), and restricts ingestion to `.md` and `.pdf` in `discover_kb_files()`. It does not run an antivirus/malware scanner on untrusted external file uploads.
 4. **Tamper-Evident WORM Audit Storage:** Approval and trace logs are stored in PostgreSQL rather than shipped to immutable object storage (e.g., S3 Object Lock) or an external SIEM.
 5. **Embedding-Specific Adversaries / Membership Inference:** No differential privacy or adversarial embedding perturbation defenses are applied.

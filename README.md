@@ -2,7 +2,7 @@
 
 **Atlas** is a multi-tenant AI support copilot for Northwind Cloud (`acme`, `globex`, `initech`, `soylent`). It answers customer questions from tenant-isolated knowledge bases with citations, performs safe read/write actions via an MCP tool server with human-in-the-loop approval for state-changing actions, enforces input/output guardrails, and logs per-request cost and latency traces.
 
-> **Project Status:** Complete 3-layer multi-tenant support copilot (`core/`, `ingest/`, `retrieval/`, `memory/`, `prompts/`, `rag/`, `agent/`, `mcp_server/`, `guardrails/`, `gateway/`, `app/`, `eval/`), container stack, CI pipeline, and Cloud Plan verified in [GOAL.md](GOAL.md).
+> **Project Status:** Complete 3-layer multi-tenant support copilot (`core/`, `ingest/`, `retrieval/`, `memory/`, `prompts/`, `rag/`, `agent/`, `mcp_server/`, `guardrails/`, `gateway/`, `app/`, `eval/`), container stack, CI pipeline, and live evaluation report verified in [GOAL.md](GOAL.md); Cloud Deployment Plan (`P8`) pending finalization in [docs/design.md](docs/design.md).
 
 ---
 
@@ -13,18 +13,18 @@
    - `ingest/` & `retrieval/`: Docling layout/table/OCR PDF + Markdown parser, `HybridChunker` (`tiktoken`), PostgreSQL 16 + `pgvector` + `tsvector` RRF hybrid search (SQL `WHERE tenant_id = %s` + RLS), local `CrossEncoderReranker`, and indirect prompt-injection sanitization.
    - `mcp_server/`: Official `mcp` Python SDK exposing `get_ticket`, `get_order_status`, and `draft_refund` over `mock_api` with `RetryPolicy` exponential backoff and `504` timeout handling.
    - `gateway/`: Single choke point for model calls (`GoogleLLMProvider`, `GoogleEmbeddingProvider`, `OllamaLLMProvider` circuit-breaker chat fallback, `PricingCalculator`, `BudgetTracker`, `PostgresTraceStore` / `InMemoryTraceStore`, structured JSON observability with secret redaction).
-   - `eval/`: `46`-case evaluation suite (`questions.csv` + `pii_and_refusal`), 5 deterministic code graders, calibrated `LLMJudge`, 3-trial V1 vs V2 comparison, and 95% Wilson / paired bootstrap CIs (`eval/REPORT.md`).
+   - `eval/`: `46`-case evaluation suite (`questions.csv`, including `pii_and_refusal`), 5 deterministic code graders, calibrated `LLMJudge`, 3-trial V1 vs V2 comparison, and 95% Wilson / paired bootstrap CIs (`eval/REPORT.md`).
 
 ---
 
 ## Key Documentation
 - [GOAL.md](GOAL.md) — Live milestone & requirement checklist (`C1`–`C7`, `A1`–`A7`, `P1`–`P8`)
-- [docs/design.md](docs/design.md) — Detailed 3-layer design, subsystem contracts, trade-offs, 100k req/mo cost model, and Cloud Plan (`P8`, TBD post-implementation)
+- [docs/design.md](docs/design.md) — Detailed 3-layer design, subsystem contracts, trade-offs, 100k req/mo cost model, and Cloud Plan (`P8` placeholder pending finalization in Section 6)
 - [docs/flows.md](docs/flows.md) — Separate flows, diagram slots (reality-verified post-implementation), and short descriptions
 - [docs/BUSINESS_RULES.md](docs/BUSINESS_RULES.md) — Domain invariants, policy precedence, tenant isolation, and approval rules
 - [docs/adr/](docs/adr/) — Architectural Decision Records (`001`–`008`)
 - [SECURITY.md](SECURITY.md) — Threat model, security controls, and explicit gaps
-- [eval/REPORT.md](eval/REPORT.md) — Evaluation harness specification & results template
+- [eval/REPORT.md](eval/REPORT.md) — Live two-version evaluation report (`46` cases x `3` trials, V1 `87.7%` vs V2 `97.1%`, calibration `kappa=1.000`, `$0.312058 USD`)
 - [AI_USAGE.md](AI_USAGE.md) — AI assistant usage & verification log
 
 ---
@@ -64,4 +64,4 @@ INTEGRATION_TEST=1 DATABASE_URL=postgresql+psycopg://atlas:atlas@127.0.0.1:5432/
 ## Known Limits & Scope Notes
 - **Document Parsing Scope & Enterprise Format Roadmap:** `ingest/parser.py` integrates **`Docling`** (`DocumentConverter`) for layout-aware `.pdf` table, column, and OCR parsing alongside `.md` frontmatter parsing and heading-aware `tiktoken` chunking (`ingest/chunker.py`). Currently, `discover_kb_files()` scopes ingestion to `.md` and `.pdf` (`SUPPORTED_EXTENSIONS = {".md", ".pdf"}`); future production expansion will broaden `ingest/` to arbitrary enterprise upload formats (`.docx`, `.pptx`, `.html`, images) alongside pre-ingest malware scanning ([ADR-001](docs/adr/001-parsing-chunking-and-kb-versioning.md), [SECURITY.md](SECURITY.md)).
 - Embeddings rely exclusively on the configured Gemini embedding model (no local embedding fallback, avoiding mixed vector spaces; retrieval degrades to FTS keyword search if embedding calls fail).
-- Cloud deployment topology and monthly run-rate estimates are finalized in Section 6 of [docs/design.md](docs/design.md).
+- Cloud deployment topology and monthly run-rate estimates (`P8`) are currently a deferred placeholder in Section 6 of [docs/design.md](docs/design.md) pending finalization.

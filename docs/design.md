@@ -11,13 +11,13 @@
 
 All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No component outside `gateway/` communicates directly with Gemini or Ollama. All model names live in `.env` / environment configuration—never hardcoded in Python.
 
-### 1.1 Overall Application Flow (Tier 1 Verified in `M4`; Agentic Layers Pending `M5`–`M7`)
+### 1.1 Overall Application Flow (Verified End-to-End through `M8`)
 
-> **Flow Governance Rule:** Execution flow diagrams are **not assumed upfront**. Tier 1 (`M4`) FastAPI edge, `rag/` + `prompts/`, `gateway/pricing.py`, grounded RAG `/chat` (JSON & SSE), Small Web UI, and dynamic 50% unpinned session memory compaction flows are implemented and verified in [docs/flows.md](flows.md#1-overall-application-flow-tier-1-verified-in-m4-full-3-layer-agentic-flow-pending-m5m7) and [docs/flows.md](flows.md#4-llm-gateway-session-memory--rag-chat-flows-gatewayllm-gatewaypricingpy-appmemory-prompts-rag--c5-c6). The full 3-layer agentic flow diagram will be recorded after `M5`–`M7` end-to-end execution.
+> **Flow Governance Rule:** Execution flow diagrams are recorded only after each subsystem is implemented and executed. All end-to-end and subsystem flows (`M3`–`M8`) are verified in [docs/flows.md](flows.md).
 
-**Planned 3-Layer Component Boundaries:**
+**3-Layer Component Boundaries:**
 
-- **Layer 1 (`app/`, `guardrails/`):** FastAPI HTTP/SSE edge (`app/main.py` minimal entrypoint + `app/dependencies.py` + `app/routes/` routers `{system, ingest, chat, sessions}.py` serving `GET /` Small Web UI [Tier 1 Bonus], `POST /chat`, `POST /ingest`, `POST /approvals/{approval_id}/decision`, `GET /healthz`, `GET /readyz`, `GET /sessions/{session_id}`), authentication & `TenantContext`, per-tenant rate limit, bounded session memory (`SESSION_MAX_MESSAGES=20` or `SESSION_MAX_TOKENS=5000` including `summary` tokens; compacting `SESSION_COMPACT_RATIO=0.5` of unpinned turns within `SESSION_SUMMARY_MAX_TOKENS=600` while preserving `pinned=True` goals/approvals), and input/output guardrails.
+- **Layer 1 (`app/`, `guardrails/`):** FastAPI HTTP/SSE edge (`app/main.py` minimal entrypoint + `app/dependencies.py` + `app/routes/` routers `{system, ingest, chat, approvals, observability, sessions}.py` serving `GET /` Small Web UI [Tier 1 Bonus], `POST /chat` [`mode="rag"` | `"agent"`], `POST /ingest`, `GET /approvals`, `POST /approvals/{approval_id}/decision`, `GET /traces`, `GET /budgets`, `GET /healthz`, `GET /readyz`, `GET /sessions/{session_id}`), authentication & `TenantContext`, per-tenant token-bucket rate limit (`app/rate_limit.py` `TenantRateLimiter`), bounded session memory (`SESSION_MAX_MESSAGES=20` or `SESSION_MAX_TOKENS=5000` including `summary` tokens; compacting `SESSION_COMPACT_RATIO=0.5` of unpinned turns within `SESSION_SUMMARY_MAX_TOKENS=600` while preserving `pinned=True` goals/approvals), and input/output guardrails (`GuardrailService`).
 - **Layer 2 (`rag/`, `agent/`):** Standalone grounded RAG orchestration package (`rag/service.py`, `rag/models.py` with `GroundedAnswerOutput.cited_chunk_ids` and `pin_user_message`, clean customer prose free of inline chunk/doc tags, `_build_grounded_citations(..., allow_fallback=not abstained)` preserving explicit partial-context `cited_chunk_ids` while returning `[]` on abstention with empty `cited_chunk_ids`, and SSE `<citations_json>` trailer stripping delivering `citations` inside `event: done`) + plain Python `asyncio` state machine (`agent/`, `Pydantic v2`) controlling planning, step/token/wall-clock caps, human-approval pause/resume, and bounded evidence reflection.
 - **Layer 3 (`core/`, `memory/`, `prompts/`, `ingest/`, `retrieval/`, `mcp_server/`, `gateway/`, `mock_api/`):** Centralized `.env` configuration (`core/config.py`), standalone conversation/agent memory package (`memory/`), versioned Jinja2 prompt registry (`prompts/manager.py`, `prompts/v1/` via `PROMPT_VERSION=v1`), Postgres 16 + `pgvector` + `tsvector` storage/retrieval, MCP tool server over `mock_api`, and single `gateway/` choke point (including `gateway/pricing.py` `PricingCalculator` + `LLMUsage.cost_usd`, Google Gemini, and local Ollama chat fallback).
 
@@ -31,9 +31,9 @@ _(Separate flows, diagram slots, and concise step descriptions live in [docs/flo
 
 ---
 
-## 2. Section-Wise Subsystem Scope & Contracts (Flows Pending Code Execution)
+## 2. Section-Wise Subsystem Scope & Contracts
 
-> **Note:** Section-wise Mermaid flow diagrams (`2.1`–`2.6`) will be written and verified only after each subsystem's code is implemented and executed.
+> **Note:** Reality-verified Mermaid flow diagrams (`2.1`–`2.6`) are maintained in [docs/flows.md](flows.md).
 
 ### 2.1 Ingestion Pipeline (`ingest/`) — `C2`
 
@@ -51,24 +51,24 @@ _(Separate flows, diagram slots, and concise step descriptions live in [docs/flo
 
 - **Libraries:** Python 3.12+ `asyncio`, `Pydantic v2`.
 - **Target Scope:** Logged `ExecutionPlan` (`A3`), bounded execution loop (`MAX_AGENT_STEPS`, `MAX_TOKENS_PER_REQUEST`, `MAX_WALL_CLOCK_SECONDS`), Pydantic v2 tool argument validation (`A7`), bounded evidence reflection (`A5`), and explicit abstention when unsupported (`C5`).
-- **Reality Flow Diagram:** _Pending `M5`–`M6` implementation and execution verification._
+- **Reality Flow Diagram:** Verified in `M5`–`M6` — see [docs/flows.md](flows.md#5-agent-runtime-mcp-resilience--evidence-reflection-agent-mcp_server--a1-a2-a3-a5-a6-a7).
 
-### 2.4 Human Approval Pause / Resume (`approvals`) — `A4`
+### 2.4 Human Approval Pause / Resume (`agent/approvals/`, `app/routes/approvals.py`) — `A4`
 
-- **Target Scope:** Intercept state-changing tool calls (`draft_refund`) prior to MCP execution, persist checkpoint + `idempotency_key` in Postgres `approval_requests`, return a helpful user-facing `answer` summarizing verified findings + explicit human-review status (`awaiting_approval`, `approval_id`), and resume atomically via `POST /approvals/{approval_id}/decision`. On both `approve` and `reject`, return the human **decision (`approved` | `rejected`) and reviewer description (`comment`)** back to the originating `session_id` (persisted in session history and returned in the resume response).
-- **Reality Flow Diagram:** _Pending `M6` implementation and execution verification._
+- **Target Scope:** Intercept state-changing tool calls (`draft_refund`) prior to MCP execution, persist checkpoint + `idempotency_key` in Postgres `approval_requests`, return a helpful user-facing `answer` summarizing verified findings + explicit human-review status (`awaiting_approval`, `approval_id`), expose pending checkpoints via `GET /approvals`, and resume atomically via `POST /approvals/{approval_id}/decision`. On both `approve` and `reject`, pin the human **decision (`approved` | `rejected`), reviewer ID, `draft_id`, and description** (`pinned=True`) back to the originating `session_id` and return `ApprovalDecisionResponse`.
+- **Reality Flow Diagram:** Verified in `M6` — see [docs/flows.md](flows.md#6-human-in-the-loop-approval-pause--resume-agentapprovals-approutesapprovalspy--a4).
 
 ### 2.5 Guardrails, LLM Gateway & Observability (`guardrails/`, `gateway/`) — `P2`–`P6`
 
 - **Libraries:** `google-genai`, `httpx` (Ollama + `mock_api`), `structlog`, Postgres `request_traces`.
-- **Target Scope:** Single `gateway/` choke point with `gateway/pricing.py` (`PricingCalculator` populating `LLMUsage.cost_usd` starting in `M4`), per-request & project USD budgets (`M7`), deterministic caching, timeouts + jittered retries + circuit breaker with Ollama local chat fallback, input/output guardrails, and `request_id`-linked logs/traces.
-- **Reality Flow Diagram:** _Pending `M7` implementation and execution verification._
+- **Target Scope:** Single `gateway/` choke point with `gateway/pricing.py` (`PricingCalculator` populating `LLMUsage.cost_usd`), per-request/tenant-daily/global-daily/project USD budgets (`BudgetTracker`), deterministic caching, timeouts + jittered retries + `CircuitBreaker` with `OllamaLLMProvider` local chat fallback, `GuardrailService` input/output checks, and `request_id`-linked logs/traces (`PostgresTraceStore` / `InMemoryTraceStore`, `GET /traces`, `GET /budgets`).
+- **Reality Flow Diagram:** Verified in `M7` — see [docs/flows.md](flows.md#7-guardrails-llm-gateway-rate-limiting--observability-guardrails-gateway-apprate_limitpy--p2p6).
 
 ### 2.6 Evaluation Harness (`eval/`) — `P1`
 
 - **Libraries:** `pytest` / standalone `eval/run_eval.py`, `numpy`, `scipy`.
-- **Target Scope:** `>= 45` tagged cases × 3 trials × 2 versions (`V1` vs `V2`), 5 deterministic code graders + 1 human-calibrated LLM judge, 95% Wilson & paired bootstrap confidence intervals, written to `eval/REPORT.md`.
-- **Reality Flow Diagram:** _Pending `M8` implementation and execution verification._
+- **Target Scope:** `46` tagged cases (`questions.csv`) × 3 trials × 2 versions (`V1` vs `V2`), 5 deterministic code graders + 1 human-calibrated LLM judge (`22`-sample calibration split), 95% Wilson & paired bootstrap confidence intervals, written to `eval/REPORT.md`, `eval/results.json`, and `eval/trial_results.json`.
+- **Reality Flow Diagram:** Verified in `M8` — see [docs/flows.md](flows.md#8-evaluation-harness-eval--p1).
 
 ---
 
@@ -79,8 +79,10 @@ _(Separate flows, diagram slots, and concise step descriptions live in [docs/flo
    - `GET /healthz`: Liveness (`200 OK`).
    - `GET /readyz`: Checks Postgres + `pgvector`, MCP reachability, and config (`200` | `503`).
    - `POST /ingest`: `{ "tenant_id": "acme" | "all", "path": "kb" }` -> `{ "documents_processed", "chunks_created", "skipped", "warnings" }`.
-   - `POST /chat`: `{ "tenant_id", "session_id", "query", "stream": false }` -> JSON or SSE (`token`, `plan`, `tool_call`, `approval_required`, `done`, `error`; resolved `citations` with `chunk_id` are returned inside the final `done` payload rather than separate `citation` events).
-   - `POST /approvals/{approval_id}/decision`: `{ "tenant_id", "decision": "approve"|"reject", "reviewer_id", "description" }` -> `{ "approval_id", "session_id", "status", "decision", "description", "answer", "draft_id" }` (also persisted into that `session_id`'s message history).
+   - `POST /chat`: `{ "tenant_id", "session_id", "query", "mode": "rag"|"agent", "stream": false }` -> JSON or SSE (`token`, `plan`, `tool_call`, `approval_required`, `done`, `error`; resolved `citations` with `chunk_id` are returned inside the final `done` payload rather than separate `citation` events).
+   - `GET /approvals`: `?session_id=...` -> `{ "tenant_id", "approvals": [...] }`
+   - `POST /approvals/{approval_id}/decision`: `{ "tenant_id", "decision": "approve"|"reject", "reviewer_id", "description" }` -> `{ "approval_id", "tenant_id", "session_id", "status", "decision", "reviewer_id", "description", "draft_id", "tool_output", "decided_at" }` (also persisted as `pinned=True` into `session_id` history).
+   - `GET /traces` & `GET /budgets`: tenant-scoped execution trace records and daily/cumulative USD spend status.
 2. **Starter Knowledge Base (`kb/<tenant>/*.md|pdf`):**
    - ~60 docs across `acme`, `globex`, `initech`, `soylent` covering `refund_policy`, `sla_terms`, `runbook`, `faq`, `release_notes`.
    - Intentional traps: superseded `v1.0` policies vs active `v2.0` policies, overlapping docs, messy multi-column/header-footer PDFs, embedded prompt-injection document, and unanswerable topics.

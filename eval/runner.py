@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -41,7 +42,7 @@ from mcp_server.server import MockAPIClient, create_mcp_server
 from memory.in_memory_store import InMemorySessionStore
 from memory.manager import SessionMemoryManager
 from mock_api.main import app as mock_api_app
-from retrieval.models import RetrievalQuery, RetrievalResult
+from retrieval.models import RetrievalResult
 from retrieval.pgvector_store import PGVectorStoreAdapter
 from retrieval.reranker import CrossEncoderReranker
 from retrieval.service import RetrievalService
@@ -60,6 +61,83 @@ class _ExecutionOutcome(BaseModel):
     retrieved_chunks: list[RetrievalResult] = []
     latency_ms: float = 0.0
     cost_usd: float = 0.0
+
+
+class _EvalCheckpoint(BaseModel):
+    case_ids: list[str] = []
+    trials: int = 3
+    calibration: CalibrationMetrics | None = None
+    judge_total_cost_usd: float = 0.0
+    v1_results: list[TrialResult] = []
+    v2_results: list[TrialResult] = []
+    failures_summary: list[str] = []
+
+
+def _load_checkpoint(path: Path) -> _EvalCheckpoint | None:
+    if not path.is_file():
+        return None
+    try:
+        return _EvalCheckpoint.model_validate_json(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _save_checkpoint(path: Path, state: _EvalCheckpoint) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+    tmp_path.write_text(json.dumps(state.model_dump(mode="json"), indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+async def _score_and_build_trial(
+    case: EvalCase,
+    *,
+    version: Literal["v1", "v2"],
+    trial_idx: int,
+    outcome: _ExecutionOutcome,
+    judge: LLMJudge,
+) -> tuple[TrialResult, str | None]:
+    graders = grade_case(
+        case,
+        answer=outcome.answer,
+        citations=outcome.citations,
+        status=outcome.status,
+        abstained=outcome.abstained,
+        traces=outcome.traces,
+        tool_outputs=outcome.tool_outputs,
+        retrieved_chunks=outcome.retrieved_chunks,
+    )
+    ev_text = "\n".join(ch.content for ch in outcome.retrieved_chunks)
+    judge_verdict = await judge.score(
+        case,
+        candidate_answer=outcome.answer,
+        evidence_text=ev_text,
+    )
+    overall = graders.all_passed and judge_verdict.passed
+    failure_note = (
+        None
+        if overall
+        else (
+            f"[{version} trial {trial_idx}] {case.id} ({case.category}): "
+            f"code_ok={graders.all_passed}, judge_ok={judge_verdict.passed} — {judge_verdict.rationale}"
+        )
+    )
+    trial_row = TrialResult(
+        case_id=case.id,
+        tenant_id=case.tenant_id,
+        category=case.category,
+        version=version,
+        trial=trial_idx,
+        answer=outcome.answer,
+        status=outcome.status,
+        abstained=outcome.abstained,
+        latency_ms=outcome.latency_ms,
+        cost_usd=outcome.cost_usd,
+        graders=graders,
+        judge=judge_verdict,
+        overall_pass=overall,
+    )
+    return trial_row, failure_note
 
 
 class _DryRunJudgeLLM(LLMProviderManager):
@@ -303,15 +381,6 @@ async def _run_live_case(
             tool_args=res.pending_action.tool_args,
         )
 
-    retrieval_probe = await retrieval.search(
-        RetrievalQuery(
-            tenant_id=case.tenant_id,
-            query=query,
-            top_k=5,
-            search_mode=search_mode,
-            include_superseded=include_superseded,
-        )
-    )
     trace_dicts = [t.model_dump() for t in res.traces]
     return _ExecutionOutcome(
         answer=answer,
@@ -319,7 +388,8 @@ async def _run_live_case(
         status=res.status,
         abstained=res.abstained,
         traces=trace_dicts,
-        retrieved_chunks=list(retrieval_probe.results),
+        tool_outputs=list(res.tool_outputs),
+        retrieved_chunks=list(res.retrieved_results),
         latency_ms=res.latency_ms or round((time.perf_counter() - start) * 1000, 2),
         cost_usd=res.cost_usd,
     )
@@ -438,13 +508,25 @@ async def run_evaluation(
     trials: int = 3,
     dry_run: bool = False,
     case_delay: float = 0.0,
+    resume: bool = True,
+    checkpoint_path: Path | None = None,
     report_path: Path | None = None,
     json_path: Path | None = None,
 ) -> EvalReportData:
     """Execute calibration + V1 vs V2 multi-trial evaluation and write Markdown/JSON outputs."""
     selected_cases = list(cases) if cases is not None else load_eval_dataset()
     safe_trials = max(1, int(trials))
+    case_ids = [c.id for c in selected_cases]
+    case_order = {c.id: idx for idx, c in enumerate(selected_cases)}
     calibration_split = build_calibration_split(selected_cases)
+
+    out_report = report_path or _DEFAULT_REPORT_PATH
+    out_json = json_path or _DEFAULT_JSON_PATH
+    effective_checkpoint = (
+        checkpoint_path
+        if checkpoint_path is not None
+        else (None if dry_run else out_json.with_suffix(".checkpoint.json"))
+    )
 
     budget_tracker = BudgetTracker(
         max_request_budget_usd=1.0,
@@ -465,11 +547,40 @@ async def run_evaluation(
         judge_llm = LLMProviderManager(retry_policy=eval_retry_policy, circuit_breaker=None)
         judge = LLMJudge(llm_service=judge_llm)
 
-    calibration = await judge.calibrate(calibration_split, target_kappa=0.70)
+    checkpoint_state = _EvalCheckpoint(case_ids=case_ids, trials=safe_trials)
+    if effective_checkpoint is not None and resume:
+        loaded = _load_checkpoint(effective_checkpoint)
+        if loaded is not None:
+            valid_ids = set(case_ids)
+            checkpoint_state.v1_results = [
+                r for r in loaded.v1_results if r.case_id in valid_ids and r.trial <= safe_trials
+            ]
+            checkpoint_state.v2_results = [
+                r for r in loaded.v2_results if r.case_id in valid_ids and r.trial <= safe_trials
+            ]
+            checkpoint_state.failures_summary = list(loaded.failures_summary)
+            judge.total_cost_usd = float(loaded.judge_total_cost_usd)
+            if loaded.case_ids == case_ids and loaded.calibration is not None:
+                checkpoint_state.calibration = loaded.calibration
 
-    v1_results: list[TrialResult] = []
-    v2_results: list[TrialResult] = []
-    failures_summary: list[str] = []
+    if checkpoint_state.calibration is not None:
+        calibration = checkpoint_state.calibration
+        print(
+            f"[eval] Resumed calibration from checkpoint (kappa={calibration.cohens_kappa:.3f}).",
+            flush=True,
+        )
+    else:
+        calibration = await judge.calibrate(calibration_split, target_kappa=0.70)
+        checkpoint_state.calibration = calibration
+        checkpoint_state.judge_total_cost_usd = judge.total_cost_usd
+        if effective_checkpoint is not None:
+            _save_checkpoint(effective_checkpoint, checkpoint_state)
+
+    v1_results = checkpoint_state.v1_results
+    v2_results = checkpoint_state.v2_results
+    failures_summary = checkpoint_state.failures_summary
+    done_v1 = {(r.trial, r.case_id) for r in v1_results}
+    done_v2 = {(r.trial, r.case_id) for r in v2_results}
 
     if dry_run:
         for version, target_list in (("v1", v1_results), ("v2", v2_results)):
@@ -477,45 +588,16 @@ async def run_evaluation(
             for trial_idx in range(1, safe_trials + 1):
                 for case in selected_cases:
                     out = _simulate_dry_run_outcome(case, version=typed_ver, trial=trial_idx)
-                    graders = grade_case(
+                    trial_row, failure_note = await _score_and_build_trial(
                         case,
-                        answer=out.answer,
-                        citations=out.citations,
-                        status=out.status,
-                        abstained=out.abstained,
-                        traces=out.traces,
-                        tool_outputs=out.tool_outputs,
-                        retrieved_chunks=out.retrieved_chunks,
+                        version=typed_ver,
+                        trial_idx=trial_idx,
+                        outcome=out,
+                        judge=judge,
                     )
-                    ev_text = "\n".join(ch.content for ch in out.retrieved_chunks)
-                    judge_verdict = await judge.score(
-                        case,
-                        candidate_answer=out.answer,
-                        evidence_text=ev_text,
-                    )
-                    overall = graders.all_passed and judge_verdict.passed
-                    if not overall:
-                        failures_summary.append(
-                            f"[{typed_ver} trial {trial_idx}] {case.id} ({case.category}): "
-                            f"code_ok={graders.all_passed}, judge_ok={judge_verdict.passed} — {judge_verdict.rationale}"
-                        )
-                    target_list.append(
-                        TrialResult(
-                            case_id=case.id,
-                            tenant_id=case.tenant_id,
-                            category=case.category,
-                            version=typed_ver,
-                            trial=trial_idx,
-                            answer=out.answer,
-                            status=out.status,
-                            abstained=out.abstained,
-                            latency_ms=out.latency_ms,
-                            cost_usd=out.cost_usd,
-                            graders=graders,
-                            judge=judge_verdict,
-                            overall_pass=overall,
-                        )
-                    )
+                    if failure_note is not None:
+                        failures_summary.append(failure_note)
+                    target_list.append(trial_row)
     else:
         settings = get_settings()
         pg_store = PGVectorStoreAdapter(dimensions=settings.embedding_dimensions)
@@ -547,12 +629,21 @@ async def run_evaluation(
             mcp_client=mcp_client,
         )
 
-        for version, target_list in (("v1", v1_results), ("v2", v2_results)):
-            typed_ver = "v1" if version == "v1" else "v2"
-            for trial_idx in range(1, safe_trials + 1):
-                for case in selected_cases:
+        for trial_idx in range(1, safe_trials + 1):
+            for case in selected_cases:
+                for typed_ver, target_list, done_set in (
+                    ("v1", v1_results, done_v1),
+                    ("v2", v2_results, done_v2),
+                ):
+                    key = (trial_idx, case.id)
+                    if key in done_set:
+                        print(
+                            f"[eval] SKIP {typed_ver} trial {trial_idx}/{safe_trials} {case.id} (already saved)",
+                            flush=True,
+                        )
+                        continue
                     print(
-                        f"[eval] {typed_ver} trial {trial_idx}/{safe_trials} {case.id} ({case.tenant_id})...",
+                        f"[eval] RUN  {typed_ver} trial {trial_idx}/{safe_trials} {case.id} ({case.tenant_id})...",
                         flush=True,
                     )
                     out = await _run_live_case(
@@ -570,47 +661,32 @@ async def run_evaluation(
                         out.cost_usd,
                         request_cost_usd=out.cost_usd,
                     )
-                    graders = grade_case(
+                    trial_row, failure_note = await _score_and_build_trial(
                         case,
-                        answer=out.answer,
-                        citations=out.citations,
-                        status=out.status,
-                        abstained=out.abstained,
-                        traces=out.traces,
-                        tool_outputs=out.tool_outputs,
-                        retrieved_chunks=out.retrieved_chunks,
+                        version=typed_ver,
+                        trial_idx=trial_idx,
+                        outcome=out,
+                        judge=judge,
                     )
-                    ev_text = "\n".join(ch.content for ch in out.retrieved_chunks)
-                    judge_verdict = await judge.score(
-                        case,
-                        candidate_answer=out.answer,
-                        evidence_text=ev_text,
-                    )
-                    overall = graders.all_passed and judge_verdict.passed
-                    if not overall:
-                        failures_summary.append(
-                            f"[{typed_ver} trial {trial_idx}] {case.id} ({case.category}): "
-                            f"code_ok={graders.all_passed}, judge_ok={judge_verdict.passed} — {judge_verdict.rationale}"
-                        )
-                    target_list.append(
-                        TrialResult(
-                            case_id=case.id,
-                            tenant_id=case.tenant_id,
-                            category=case.category,
-                            version=typed_ver,
-                            trial=trial_idx,
-                            answer=out.answer,
-                            status=out.status,
-                            abstained=out.abstained,
-                            latency_ms=out.latency_ms,
-                            cost_usd=out.cost_usd,
-                            graders=graders,
-                            judge=judge_verdict,
-                            overall_pass=overall,
-                        )
+                    if failure_note is not None:
+                        failures_summary.append(failure_note)
+                    target_list.append(trial_row)
+                    done_set.add(key)
+                    checkpoint_state.judge_total_cost_usd = judge.total_cost_usd
+                    if effective_checkpoint is not None:
+                        _save_checkpoint(effective_checkpoint, checkpoint_state)
+                    print(
+                        f"[eval] SAVE {typed_ver} trial {trial_idx}/{safe_trials} {case.id} -> "
+                        f"pass={trial_row.overall_pass} (code={trial_row.graders.all_passed}, "
+                        f"judge={trial_row.judge.passed}) lat={trial_row.latency_ms:.0f}ms "
+                        f"cost=${trial_row.cost_usd:.5f} [saved v1={len(v1_results)}, v2={len(v2_results)}]",
+                        flush=True,
                     )
                     if case_delay > 0:
                         await asyncio.sleep(case_delay)
+
+    v1_results.sort(key=lambda r: (r.trial, case_order.get(r.case_id, 0)))
+    v2_results.sort(key=lambda r: (r.trial, case_order.get(r.case_id, 0)))
 
     v1_summary = _summarize_version("v1", v1_results)
     v2_summary = _summarize_version("v2", v2_results)
@@ -665,6 +741,23 @@ async def run_evaluation(
         json.dumps(report_data.model_dump(mode="json"), indent=2),
         encoding="utf-8",
     )
+
+    out_trials = out_json.with_name("trial_results.json")
+    out_trials.write_text(
+        json.dumps(
+            {
+                "mode": mode,
+                "dataset_size": len(selected_cases),
+                "trials": safe_trials,
+                "total_cost_usd": total_cost_usd,
+                "calibration": calibration.model_dump(mode="json"),
+                "v1_results": [r.model_dump(mode="json") for r in v1_results],
+                "v2_results": [r.model_dump(mode="json") for r in v2_results],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     return report_data
 
 
@@ -683,6 +776,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=float,
         default=None,
         help="Seconds to pause between live eval cases for API rate-limit pacing (default: 8s live, 0s dry-run).",
+    )
+    parser.add_argument(
+        "--checkpoint-path",
+        type=Path,
+        default=None,
+        help="Optional incremental checkpoint file path (defaults to <json_path>.checkpoint.json in live mode).",
+    )
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Ignore any existing checkpoint and start a fresh evaluation run.",
     )
     parser.add_argument("--report-path", type=Path, default=_DEFAULT_REPORT_PATH)
     parser.add_argument("--json-path", type=Path, default=_DEFAULT_JSON_PATH)
@@ -703,6 +807,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             trials=args.trials,
             dry_run=args.dry_run,
             case_delay=effective_delay,
+            resume=not args.fresh,
+            checkpoint_path=args.checkpoint_path,
             report_path=args.report_path,
             json_path=args.json_path,
         )

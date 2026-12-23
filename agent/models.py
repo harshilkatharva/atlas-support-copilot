@@ -167,6 +167,8 @@ class AgentRunResult(BaseModel):
     plan: ExecutionPlan | None = None
     pending_action: PendingApprovalAction | None = None
     traces: list[AgentStepTrace] = Field(default_factory=list)
+    retrieved_results: list[RetrievalResult] = Field(default_factory=list)
+    tool_outputs: list[dict[str, Any]] = Field(default_factory=list)
     step_count: int = 0
     tokens_used: int = 0
     cost_usd: float = 0.0

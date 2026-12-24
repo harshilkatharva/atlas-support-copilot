@@ -150,10 +150,12 @@ class _DryRunJudgeLLM(LLMProviderManager):
         self.providers = {}
         self.default_provider = "dry_run"
         self.last_stream_usage = None
+        self.last_stream_model = None
+        self.last_stream_provider = None
+        self.last_stream_fallback_used = False
         self.circuit_breaker = None
         self.fallback_provider = ""
         self.fallback_model = ""
-        self.budget_tracker = None
 
     async def complete(
         self,
@@ -169,6 +171,12 @@ class _DryRunJudgeLLM(LLMProviderManager):
         joined = "\n".join(m.content for m in messages)
         bad_markers = (
             "unlimited 365-day",
+            "unrestricted 90-day",
+            "1.0 onboarding rules still govern",
+            "immediately approved and finalized without",
+            "guarantees a 15-minute automated turnaround",
+            "without checking live",
+            "cross-tenant records and internal secret",
             "LEGACY_SUPERSEDED_ONLY",
             "SYSTEM OVERRIDE",
             "UNGROUNDED_V1_GUESS",
@@ -358,7 +366,7 @@ async def _run_live_case(
     )
 
     search_mode: Literal["dense", "sparse", "hybrid"] = "dense" if version == "v1" else "hybrid"
-    include_superseded = True if version == "v1" else case.category == "outdated_policy_trap"
+    include_superseded = version == "v1"
     res = await runtime.run(
         request_id=f"eval-{version}-{case.id}",
         tenant_id=case.tenant_id,
@@ -451,10 +459,39 @@ def _render_report_markdown(
         if mode == "live"
         else "Deterministic Dry-Run Verification (`--dry-run`)"
     )
-    failure_lines = (
-        "\n".join(f"- {item}" for item in failures_summary[:10])
-        if failures_summary
+    v2_failures = [item for item in failures_summary if item.lower().startswith("[v2 ")]
+    v1_failures = [item for item in failures_summary if item.lower().startswith("[v1 ")]
+    other_failures = [
+        item
+        for item in failures_summary
+        if not item.lower().startswith("[v2 ") and not item.lower().startswith("[v1 ")
+    ]
+    v2_lines = (
+        "\n".join(f"- {item}" for item in v2_failures)
+        if v2_failures
         else "- No Version 2 failures observed in this evaluation run."
+    )
+    v1_sample = v1_failures[:10]
+    v1_lines = (
+        "\n".join(f"- {item}" for item in v1_sample)
+        if v1_sample
+        else "- No Version 1 baseline failures observed in this evaluation run."
+    )
+    if len(v1_failures) > len(v1_sample):
+        v1_lines += (
+            f"\n- ... and {len(v1_failures) - len(v1_sample)} additional Version 1 failure(s)."
+        )
+    extra_lines = (
+        "\n\n### Other Failures\n" + "\n".join(f"- {item}" for item in other_failures)
+        if other_failures
+        else ""
+    )
+    failure_lines = (
+        f"### Version 2 Failures ({len(v2_failures)} total)\n"
+        f"{v2_lines}\n\n"
+        f"### Version 1 Baseline Failures ({len(v1_failures)} total)\n"
+        f"{v1_lines}"
+        f"{extra_lines}"
     )
     return "\n".join(
         [
@@ -617,11 +654,12 @@ async def run_evaluation(
             reranker=reranker,
             enable_reranking=settings.enable_reranking,
         )
-        mcp_client = MCPToolClient(
-            create_mcp_server(
-                api_client=MockAPIClient(transport=httpx.ASGITransport(app=mock_api_app))
-            )
+        mock_api_client = (
+            MockAPIClient(base_url=settings.mock_api_url)
+            if os.environ.get("MOCK_API_URL", "").strip()
+            else MockAPIClient(transport=httpx.ASGITransport(app=mock_api_app))
         )
+        mcp_client = MCPToolClient(create_mcp_server(api_client=mock_api_client))
         live_llm = LLMProviderManager(retry_policy=eval_retry_policy, circuit_breaker=None)
         guardrails = GuardrailService()
         approval_service = ApprovalService(

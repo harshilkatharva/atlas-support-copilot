@@ -7,7 +7,7 @@ import inspect
 import logging
 import time
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
@@ -29,9 +29,7 @@ from .models import ChatMessage, LLMResponse, LLMUsage
 from .ollama_provider import OllamaLLMProvider
 from .protocol import LLMProvider
 
-if TYPE_CHECKING:
-    from gateway.budgets import BudgetTracker
-
+_DEFAULT_CIRCUIT_BREAKER: Any = object()
 _logger = get_logger("atlas.gateway.llm")
 
 
@@ -48,10 +46,9 @@ class LLMProviderManager:
         temperature: float | None = None,
         retry_policy: RetryPolicy | None = None,
         pricing_calculator: PricingCalculator | None = None,
-        circuit_breaker: CircuitBreaker | None = None,
+        circuit_breaker: CircuitBreaker | None = _DEFAULT_CIRCUIT_BREAKER,
         fallback_provider: str | None = None,
         fallback_model: str | None = None,
-        budget_tracker: BudgetTracker | None = None,
     ) -> None:
         settings = get_settings()
         self.model: str = str(model or settings.chat_model)
@@ -59,15 +56,19 @@ class LLMProviderManager:
             temperature if temperature is not None else settings.llm_temperature
         )
         self.pricing_calculator = pricing_calculator or PricingCalculator()
-        self.circuit_breaker = circuit_breaker
+        self.circuit_breaker: CircuitBreaker | None = (
+            CircuitBreaker() if circuit_breaker is _DEFAULT_CIRCUIT_BREAKER else circuit_breaker
+        )
         self.fallback_provider: str = (
             fallback_provider if fallback_provider is not None else settings.fallback_provider
         ).strip()
         self.fallback_model: str = str(
             fallback_model if fallback_model is not None else settings.fallback_model
         )
-        self.budget_tracker = budget_tracker
         self.last_stream_usage: LLMUsage | None = None
+        self.last_stream_model: str | None = None
+        self.last_stream_provider: str | None = None
+        self.last_stream_fallback_used: bool = False
 
         self.providers: dict[str, LLMProvider] = {}
         self.default_provider: str | None = default_provider
@@ -486,6 +487,10 @@ class LLMProviderManager:
         use_provider = active_provider
         use_model = target_model
         fallback_used = False
+        self.last_stream_usage = None
+        self.last_stream_model = use_model
+        self.last_stream_provider = use_provider.provider_name
+        self.last_stream_fallback_used = False
 
         if (
             provider is None
@@ -555,6 +560,7 @@ class LLMProviderManager:
                 )
                 use_provider = fallback_prov
                 use_model = fb_model
+                fallback_used = True
                 fb_emitted = False
                 try:
                     async for delta in fallback_prov.stream(
@@ -609,6 +615,9 @@ class LLMProviderManager:
         else:
             resolved_usage = LLMUsage()
         self.last_stream_usage = resolved_usage
+        self.last_stream_model = use_model
+        self.last_stream_provider = use_provider.provider_name
+        self.last_stream_fallback_used = fallback_used
 
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
         safe_log(
@@ -622,6 +631,7 @@ class LLMProviderManager:
             completion_tokens=resolved_usage.completion_tokens,
             total_tokens=resolved_usage.total_tokens,
             cost_usd=resolved_usage.cost_usd,
+            fallback_used=fallback_used,
             latency_ms=latency_ms,
         )
 

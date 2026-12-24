@@ -42,7 +42,7 @@ class InMemoryApprovalStore:
         *,
         tenant_id: str,
         approval_id: str,
-        target_status: Literal["approved", "rejected"],
+        target_status: Literal["executing", "approved", "rejected"],
         reviewer_id: str,
         decision_comment: str,
     ) -> ApprovalRecord:
@@ -51,7 +51,7 @@ class InMemoryApprovalStore:
             record = self._records.get((tenant, approval_id))
             if record is None:
                 raise ApprovalNotFoundError(approval_id)
-            if record.status != "pending":
+            if record.status not in {"pending", "execution_failed"}:
                 raise ApprovalConflictError(approval_id, current_status=record.status)
 
             updated = record.model_copy(
@@ -72,13 +72,14 @@ class InMemoryApprovalStore:
         tenant_id: str,
         approval_id: str,
         draft_id: str | None,
+        status: Literal["approved", "execution_failed", "pending"] = "approved",
     ) -> ApprovalRecord:
         tenant = _clean_tenant(tenant_id)
         async with self._lock:
             record = self._records.get((tenant, approval_id))
             if record is None:
                 raise ApprovalNotFoundError(approval_id)
-            updated = record.model_copy(deep=True, update={"draft_id": draft_id})
+            updated = record.model_copy(deep=True, update={"draft_id": draft_id, "status": status})
             self._records[(tenant, approval_id)] = updated
             return updated.model_copy(deep=True)
 
@@ -94,7 +95,7 @@ class InMemoryApprovalStore:
                 rec.model_copy(deep=True)
                 for (rec_tenant, _), rec in self._records.items()
                 if rec_tenant == tenant
-                and rec.status == "pending"
+                and rec.status in {"pending", "execution_failed"}
                 and (session_id is None or rec.session_id == session_id)
             ]
         items.sort(key=lambda r: r.created_at, reverse=True)

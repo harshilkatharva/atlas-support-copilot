@@ -82,6 +82,8 @@ class RetrievalService:
         degraded_to_sparse = False
         effective_search_mode = query.search_mode
         results: list[RetrievalResult] = []
+        embedding_cost_usd = 0.0
+        embedding_prompt_tokens = 0
 
         if query.search_mode == "sparse":
             results = await self.store.search_keyword(
@@ -112,7 +114,14 @@ class RetrievalService:
                 )
             else:
                 try:
-                    query_vector = await self.embedding_service.embed_query(query.query)
+                    if hasattr(self.embedding_service, "embed_query_with_usage"):
+                        (
+                            query_vector,
+                            embedding_cost_usd,
+                            embedding_prompt_tokens,
+                        ) = await self.embedding_service.embed_query_with_usage(query.query)
+                    else:
+                        query_vector = await self.embedding_service.embed_query(query.query)
                 except (EmbeddingError, TimeoutError, ConnectionError) as err:
                     degraded_to_sparse = True
                     effective_search_mode = "sparse"
@@ -240,6 +249,8 @@ class RetrievalService:
             reranked=reranked,
             degraded_to_sparse=degraded_to_sparse,
             latency_ms=latency_ms,
+            embedding_cost_usd=embedding_cost_usd,
+            embedding_prompt_tokens=embedding_prompt_tokens,
         )
 
         return RetrievalResponse(
@@ -251,6 +262,8 @@ class RetrievalService:
             reranked=reranked,
             degraded_to_sparse=degraded_to_sparse,
             latency_ms=latency_ms,
+            embedding_cost_usd=embedding_cost_usd,
+            embedding_prompt_tokens=embedding_prompt_tokens,
         )
 
 

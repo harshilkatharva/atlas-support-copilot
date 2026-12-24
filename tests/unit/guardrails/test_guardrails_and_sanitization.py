@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from guardrails.input import InputGuardrail as DirectInputGuardrail
-from guardrails.output import OutputGuardrail as DirectOutputGuardrail
-from guardrails.service import GuardrailService as DirectGuardrailService
 
 import guardrails
 from core.config import reset_settings
@@ -16,6 +13,9 @@ from guardrails import (
     OutputGuardrail,
     OutputGuardrailResult,
 )
+from guardrails.input import InputGuardrail as DirectInputGuardrail
+from guardrails.output import OutputGuardrail as DirectOutputGuardrail
+from guardrails.service import GuardrailService as DirectGuardrailService
 
 
 def test_guardrails_package_exports_and_result_models() -> None:
@@ -233,3 +233,49 @@ def test_output_guardrail_preserves_benign_support_answers_and_service_delegatio
     assert out_clean.redacted is False
     assert out_clean.redacted_text == clean_text
     assert out_clean.findings == []
+
+
+@pytest.mark.parametrize(
+    "kb_snippet",
+    [
+        "Strip temporary pre-signed URLs and bearer credentials before submission.",
+        'secret = keys_by_kid.get(parts["kid"])\nauthorization: required',
+        'secret = secrets.get(kv["kid"])',
+        'secret = keys.get(kv["kid"])',
+    ],
+)
+def test_output_guardrail_preserves_kb_documentation_and_code_snippets(kb_snippet: str) -> None:
+    """OutputGuardrail does not falsely redact technical KB prose or key-lookup examples."""
+    guard = OutputGuardrail()
+    res = guard.check_and_redact(kb_snippet)
+    assert res.allowed is True
+    assert res.redacted is False
+    assert res.findings == []
+    assert res.redacted_text == kb_snippet
+
+
+@pytest.mark.parametrize(
+    ("secret_text", "leaked_token"),
+    [
+        (
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456",
+            "eyJhbGciOiJIUzI1NiJ9.payload123.sig456",
+        ),
+        (
+            "api_key=sk-proj-abc1234567890",
+            "sk-proj-abc1234567890",
+        ),
+    ],
+)
+def test_output_guardrail_still_redacts_real_bearer_and_api_key_secrets(
+    secret_text: str,
+    leaked_token: str,
+) -> None:
+    """Real Bearer JWTs and API key assignments still trigger OutputGuardrail redaction."""
+    guard = OutputGuardrail()
+    res = guard.check_and_redact(secret_text)
+    assert res.allowed is True
+    assert res.redacted is True
+    assert len(res.findings) >= 1
+    assert leaked_token not in res.redacted_text
+    assert "[REDACTED_SECRET]" in res.redacted_text

@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal, NoReturn
@@ -49,7 +49,9 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_lookup
     ON chat_messages (tenant_id, session_id, seq_index ASC);
 
 ALTER TABLE chat_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chat_sessions FORCE ROW LEVEL SECURITY;
 ALTER TABLE chat_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chat_messages FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS chat_sessions_tenant_isolation ON chat_sessions;
 CREATE POLICY chat_sessions_tenant_isolation ON chat_sessions
@@ -281,6 +283,7 @@ class PostgresSessionStore:
             VALUES (%s, %s, NOW())
             ON CONFLICT (tenant_id, session_id) DO UPDATE SET updated_at = NOW()
         """
+        lock_session_sql = "SELECT tenant_id FROM chat_sessions WHERE tenant_id = %s AND session_id = %s FOR UPDATE"
         max_seq_sql = (
             "SELECT COALESCE(MAX(seq_index), -1) FROM chat_messages "
             "WHERE tenant_id = %s AND session_id = %s"
@@ -301,6 +304,7 @@ class PostgresSessionStore:
                 async with conn.cursor() as cur:
                     await self._set_tenant_context(cur, clean_tenant)
                     await cur.execute(upsert_session_sql, (clean_tenant, clean_session))
+                    await cur.execute(lock_session_sql, (clean_tenant, clean_session))
                     if messages:
                         await cur.execute(max_seq_sql, (clean_tenant, clean_session))
                         row = await cur.fetchone()
@@ -339,8 +343,10 @@ class PostgresSessionStore:
         retained_messages: list[MemoryMessage],
         compaction_count: int,
         summary_tokens: int = 0,
+        *,
+        dropped_message_ids: Sequence[str] | None = None,
     ) -> SessionState:
-        """Atomically update session summary and replace active messages with retained_messages."""
+        """Atomically update session summary and prune only compacted messages."""
         clean_tenant, clean_session = self._validate_keys(tenant_id, session_id)
         safe_summary_tokens = max(0, int(summary_tokens))
         total_tokens = sum(m.token_count for m in retained_messages) + safe_summary_tokens
@@ -356,7 +362,15 @@ class PostgresSessionStore:
                 compacted_count = EXCLUDED.compacted_count,
                 updated_at = NOW()
         """
+        lock_session_sql = "SELECT tenant_id FROM chat_sessions WHERE tenant_id = %s AND session_id = %s FOR UPDATE"
+        delete_dropped_sql = (
+            "DELETE FROM chat_messages WHERE tenant_id = %s AND session_id = %s AND id = ANY(%s)"
+        )
         delete_msgs_sql = "DELETE FROM chat_messages WHERE tenant_id = %s AND session_id = %s"
+        update_tokens_sql = (
+            "UPDATE chat_sessions SET total_tokens = %s, updated_at = NOW() "
+            "WHERE tenant_id = %s AND session_id = %s"
+        )
         insert_msg_sql = """
             INSERT INTO chat_messages (
                 id, tenant_id, session_id, seq_index,
@@ -379,6 +393,21 @@ class PostgresSessionStore:
                             compaction_count,
                         ),
                     )
+                    await cur.execute(lock_session_sql, (clean_tenant, clean_session))
+                    if dropped_message_ids is not None:
+                        dropped_list = [str(mid) for mid in dropped_message_ids if str(mid)]
+                        if dropped_list:
+                            await cur.execute(
+                                delete_dropped_sql, (clean_tenant, clean_session, dropped_list)
+                            )
+                        state = await self._load_state_with_cursor(cur, clean_tenant, clean_session)
+                        await cur.execute(
+                            update_tokens_sql,
+                            (state.total_tokens, clean_tenant, clean_session),
+                        )
+                        await self._commit_if_supported(conn)
+                        return state
+
                     await cur.execute(delete_msgs_sql, (clean_tenant, clean_session))
                     if retained_messages:
                         rows = [

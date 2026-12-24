@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from pydantic import BaseModel
@@ -14,6 +15,7 @@ from agent import (
 from agent import (
     EvidenceReflector as ExportedEvidenceReflector,
 )
+from agent.guards import ExecutionBudgetGuard
 from agent.models import AgentState, ExecutionPlan, PlanStep
 from agent.reflector import EvidenceReflector
 from app.schemas import Citation
@@ -211,3 +213,84 @@ async def test_reflector_abstain_downgrade_and_agent_runtime_integration() -> No
     assert res.reflection.revision_count == 1
     assert res.answer == "Verified: 14 calendar days and <= 100 compute hours."
     assert any(t.state == "REFLECT" for t in res.traces)
+
+
+async def test_reflector_skips_or_stops_when_budget_guard_tokens_or_wall_clock_exhausted() -> None:
+    """EvidenceReflector skips LLM calls when token or wall_clock budget is already exhausted."""
+    cites = [
+        Citation(doc_id="acme-refund-v2", chunk_id="acme-c1", section="Eligibility", version="2.0")
+    ]
+    draft = GroundedAnswerOutput(
+        answer="14 calendar days.",
+        sufficient_context=True,
+        cited_chunk_ids=["acme-c1"],
+    )
+
+    # 1. Tokens already at/over max_tokens_per_request=100 -> 0 LLM calls.
+    tok_state = _state_with_evidence()
+    tok_state.tokens_used = 100
+    tok_llm = _ReflectorScriptedLLM(
+        [ReflectionVerdict(passed=False, revised_answer="Should not run")]
+    )
+    tok_out, tok_cites, tok_trace = await EvidenceReflector(llm_service=tok_llm).verify_and_revise(
+        tok_state,
+        draft,
+        citations=cites,
+        budget_guard=ExecutionBudgetGuard(max_tokens_per_request=100),
+        run_start=time.monotonic(),
+    )
+    assert tok_llm.reflect_calls == 0
+    assert tok_out.answer == draft.answer
+    assert tok_cites == cites
+    assert tok_trace.revision_count == 0 and tok_trace.revised is False
+
+    # 2. Wall clock already elapsed -> 0 LLM calls.
+    time_state = _state_with_evidence()
+    time_llm = _ReflectorScriptedLLM(
+        [ReflectionVerdict(passed=False, revised_answer="Should not run")]
+    )
+    time_out, time_cites, time_trace = await EvidenceReflector(
+        llm_service=time_llm
+    ).verify_and_revise(
+        time_state,
+        draft,
+        citations=cites,
+        budget_guard=ExecutionBudgetGuard(max_tokens_per_request=1000, max_wall_clock_seconds=1.0),
+        run_start=time.monotonic() - 2.0,
+    )
+    assert time_llm.reflect_calls == 0
+    assert time_out.answer == draft.answer
+    assert time_cites == cites
+    assert time_trace.revision_count == 0 and time_trace.revised is False
+
+    # 3. Inter-round exhaustion: 1st call pushes tokens_used >= 100, stopping before 2nd round.
+    mid_state = _state_with_evidence()
+    mid_state.tokens_used = 50
+    mid_llm = _ReflectorScriptedLLM(
+        [
+            ReflectionVerdict(
+                passed=False,
+                issues=["Round 1"],
+                revised_answer="Revised once.",
+                cited_chunk_ids=["acme-c1"],
+            ),
+            ReflectionVerdict(
+                passed=False,
+                issues=["Round 2 should not run"],
+                revised_answer="Revised twice.",
+                cited_chunk_ids=["acme-c1"],
+            ),
+        ]
+    )
+    mid_out, _, mid_trace = await EvidenceReflector(
+        llm_service=mid_llm, max_revisions=2
+    ).verify_and_revise(
+        mid_state,
+        draft,
+        citations=cites,
+        budget_guard=ExecutionBudgetGuard(max_tokens_per_request=100),
+        run_start=time.monotonic(),
+    )
+    assert mid_llm.reflect_calls == 1
+    assert mid_out.answer == "Revised once."
+    assert mid_trace.revision_count == 1

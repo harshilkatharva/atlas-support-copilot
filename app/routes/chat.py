@@ -24,6 +24,7 @@ from ..schemas import ChatRequest, ChatResponse
 
 router = APIRouter()
 _TOOL_TRACE_ACTIONS = frozenset({"retrieve_kb", "call_mcp_tool", "request_approval"})
+_STREAM_REDACTION_HOLDBACK = 160
 
 
 def format_sse_event(event: str, data: Any) -> str:
@@ -58,13 +59,18 @@ async def _record_budget_and_trace(
     mode: str,
     check_budget: bool = True,
 ) -> None:
+    budget_error: BudgetExceededError | None = None
     budget_tracker: BudgetTracker | None = getattr(request.app.state, "budget_tracker", None)
     if check_budget and budget_tracker is not None and response.cost_usd > 0.0:
-        budget_tracker.check_and_record(
-            response.tenant_id,
-            response.cost_usd,
-            request_cost_usd=response.cost_usd,
-        )
+        try:
+            await budget_tracker.check_and_record_async(
+                response.tenant_id,
+                response.cost_usd,
+                request_cost_usd=response.cost_usd,
+                record_on_exceed=True,
+            )
+        except BudgetExceededError as err:
+            budget_error = err
 
     trace_store: TraceStoreProtocol | None = getattr(request.app.state, "trace_store", None)
     if trace_store is not None:
@@ -84,9 +90,12 @@ async def _record_budget_and_trace(
                 cost_usd=response.cost_usd,
                 fallback_used=response.fallback_used,
                 guardrail_triggered=response.guardrail_triggered,
-                status=response.status,
+                status="budget_exceeded" if budget_error is not None else response.status,
             )
         )
+
+    if budget_error is not None:
+        raise budget_error
 
 
 async def _run_agent_turn(
@@ -113,6 +122,42 @@ async def _run_agent_turn(
         search_mode=body.search_mode,
         include_superseded=body.include_superseded,
     )
+
+    llm_service = getattr(request.app.state, "llm_service", None)
+    resolved_model = result.model or str(getattr(llm_service, "model", "") or "")
+    resolved_provider = result.provider or str(getattr(llm_service, "default_provider", "") or "")
+
+    budget_tracker: BudgetTracker | None = getattr(request.app.state, "budget_tracker", None)
+    if budget_tracker is not None and result.cost_usd > 0.0:
+        try:
+            await budget_tracker.check_and_record_async(
+                result.tenant_id,
+                result.cost_usd,
+                request_cost_usd=result.cost_usd,
+                record_on_exceed=True,
+            )
+        except BudgetExceededError as err:
+            trace_store: TraceStoreProtocol | None = getattr(request.app.state, "trace_store", None)
+            if trace_store is not None:
+                await trace_store.record(
+                    RequestTraceRecord(
+                        request_id=result.request_id,
+                        tenant_id=result.tenant_id,
+                        session_id=result.session_id,
+                        mode="agent",
+                        model=resolved_model,
+                        provider=resolved_provider,
+                        prompt_tokens=result.prompt_tokens,
+                        completion_tokens=result.completion_tokens,
+                        total_tokens=result.tokens_used,
+                        latency_ms=result.latency_ms,
+                        cost_usd=result.cost_usd,
+                        fallback_used=result.fallback_used,
+                        guardrail_triggered=result.guardrail_triggered,
+                        status="budget_exceeded",
+                    )
+                )
+            raise err
 
     pending_action = result.pending_action
     if result.status == "awaiting_approval" and pending_action is not None:
@@ -141,7 +186,6 @@ async def _run_agent_turn(
             }
         )
 
-    llm_service = getattr(request.app.state, "llm_service", None)
     return ChatResponse(
         request_id=result.request_id,
         tenant_id=result.tenant_id,
@@ -157,13 +201,17 @@ async def _run_agent_turn(
         reflection=_dump_if_model(result.reflection),
         step_count=result.step_count,
         tokens_used=result.tokens_used,
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
         cost_usd=result.cost_usd,
-        model=str(getattr(llm_service, "model", "") or ""),
-        provider=str(getattr(llm_service, "default_provider", "") or ""),
+        model=resolved_model,
+        provider=resolved_provider,
+        fallback_used=result.fallback_used,
         session_summary=result.session_summary,
         compacted=result.compacted,
         session_compacted=result.compacted,
         degraded_to_sparse=result.degraded_to_sparse,
+        guardrail_triggered=result.guardrail_triggered,
         user_pinned=result.user_pinned,
         pin_reason=result.pin_reason,
         latency_ms=result.latency_ms,
@@ -221,6 +269,21 @@ async def _stream_rag_events(
     request_id: str,
 ) -> AsyncIterator[str]:
     guardrails: GuardrailService | None = getattr(request.app.state, "guardrail_service", None)
+    pending_text = ""
+    stream_redacted = False
+
+    def _safe_cut_index(buf: str, holdback: int) -> int:
+        cut = len(buf) - holdback
+        if cut <= 0:
+            return 0
+        # Avoid splitting an inserted redaction placeholder across SSE token chunks.
+        for marker in ("[REDACTED_SECRET]", "[REDACTED_PII]"):
+            start = max(0, cut - len(marker))
+            idx = buf.find(marker, start)
+            if 0 <= idx < cut < idx + len(marker):
+                cut = idx
+        return cut
+
     async for event_payload in rag_service.stream_answer(
         tenant_id=target_tenant,
         session_id=body.session_id,
@@ -232,16 +295,34 @@ async def _stream_rag_events(
     ):
         ev_name = str(event_payload["event"])
         ev_data = event_payload["data"]
-        if ev_name == "token" and isinstance(ev_data, dict) and guardrails is not None:
+        if ev_name == "token" and isinstance(ev_data, dict):
             delta_text = str(ev_data.get("delta") or "")
-            if delta_text:
-                ev_data = {
-                    **ev_data,
-                    "delta": guardrails.inspect_output(delta_text).redacted_text,
-                }
+            if guardrails is not None:
+                if delta_text:
+                    pending_text += delta_text
+                    checked = guardrails.inspect_output(pending_text)
+                    if checked.redacted:
+                        pending_text = checked.redacted_text
+                        stream_redacted = True
+                    cut = _safe_cut_index(pending_text, _STREAM_REDACTION_HOLDBACK)
+                    if cut > 0:
+                        emit_chunk, pending_text = pending_text[:cut], pending_text[cut:]
+                        yield format_sse_event("token", {"delta": emit_chunk})
+                continue
         elif ev_name == "done" and isinstance(ev_data, dict):
+            if guardrails is not None and pending_text:
+                checked_tail = guardrails.inspect_output(pending_text)
+                if checked_tail.redacted:
+                    pending_text = checked_tail.redacted_text
+                    stream_redacted = True
+                if pending_text:
+                    yield format_sse_event("token", {"delta": pending_text})
+                pending_text = ""
+
             done_resp = ChatResponse.model_validate(ev_data)
             done_resp = _apply_output_guardrail(request, done_resp)
+            if stream_redacted and not done_resp.guardrail_triggered:
+                done_resp = done_resp.model_copy(update={"guardrail_triggered": True})
             try:
                 await _record_budget_and_trace(request, done_resp, mode="rag")
             except BudgetExceededError as err:
@@ -313,7 +394,12 @@ async def chat(
                 request_id=ctx.request_id,
             )
             clean_agent = _apply_output_guardrail(request, raw_agent)
-            await _record_budget_and_trace(request, clean_agent, mode="agent")
+            await _record_budget_and_trace(
+                request,
+                clean_agent,
+                mode="agent",
+                check_budget=False,
+            )
             return clean_agent
 
         return StreamingResponse(

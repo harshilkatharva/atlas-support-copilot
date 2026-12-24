@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import math
 from typing import Any, Literal
@@ -72,6 +74,15 @@ class SessionMemoryManager:
             raise ValueError("compact_ratio must be in (0.0, 1.0].")
         if self.summary_max_tokens <= 0:
             raise ValueError("summary_max_tokens must be greater than 0.")
+        self._session_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def _get_session_lock(self, tenant_id: str, session_id: str) -> asyncio.Lock:
+        key = (tenant_id, session_id)
+        lock = self._session_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[key] = lock
+        return lock
 
     @staticmethod
     def _validate_keys(tenant_id: str, session_id: str) -> tuple[str, str]:
@@ -174,11 +185,12 @@ class SessionMemoryManager:
             tok = msg.token_count if msg.token_count > 0 else self.token_counter.count_message(msg)
             counted.append(msg.model_copy(update={"token_count": tok}))
 
-        state = await self.store.append_messages(clean_tenant, clean_session, counted)
-        if len(state.messages) <= self.max_messages and state.total_tokens <= self.max_tokens:
-            return state
+        async with self._get_session_lock(clean_tenant, clean_session):
+            state = await self.store.append_messages(clean_tenant, clean_session, counted)
+            if len(state.messages) <= self.max_messages and state.total_tokens <= self.max_tokens:
+                return state
 
-        return await self._compact_session(state)
+            return await self._compact_session(state)
 
     def _select_dropped_indices(self, state: SessionState) -> set[int]:
         """Select oldest unpinned indices covering compact_ratio while retaining all pinned items."""
@@ -258,7 +270,7 @@ class SessionMemoryManager:
         self,
         existing_summary: str,
         dropped_messages: list[MemoryMessage],
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, int, int, int, float]:
         if self.llm_service is not None:
             sys_prompt, user_prompt = self.prompt_manager.render_memory_summary_prompts(
                 existing_summary=existing_summary,
@@ -274,9 +286,15 @@ class SessionMemoryManager:
                     prompt_messages,
                     max_tokens=self.summary_max_tokens,
                 )
+                usage = getattr(resp, "usage", None)
+                prompt_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+                comp_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+                tot_tok = int(getattr(usage, "total_tokens", 0) or (prompt_tok + comp_tok))
+                cost_usd = float(getattr(usage, "cost_usd", 0.0) or 0.0)
                 summary = resp.content.strip()
                 if summary:
-                    return self._bound_summary_tokens(summary)
+                    bounded, bounded_tokens = self._bound_summary_tokens(summary)
+                    return bounded, bounded_tokens, prompt_tok, comp_tok, tot_tok, cost_usd
             except Exception as err:
                 safe_log(
                     _logger,
@@ -286,7 +304,8 @@ class SessionMemoryManager:
                 )
 
         fallback = _extractive_summary(existing_summary, dropped_messages)
-        return self._bound_summary_tokens(fallback)
+        bounded, bounded_tokens = self._bound_summary_tokens(fallback)
+        return bounded, bounded_tokens, 0, 0, 0, 0.0
 
     async def _compact_session(self, state: SessionState) -> SessionState:
         dropped_indices = self._select_dropped_indices(state)
@@ -307,14 +326,43 @@ class SessionMemoryManager:
             retained_count=len(retained),
         )
 
-        new_summary, summary_tokens = await self._summarize_dropped(state.summary, dropped)
-        compacted = await self.store.replace_compacted_session(
-            state.tenant_id,
-            state.session_id,
+        (
             new_summary,
-            retained,
-            state.compacted_count + 1,
-            summary_tokens=summary_tokens,
+            summary_tokens,
+            comp_prompt_tok,
+            comp_completion_tok,
+            comp_total_tok,
+            comp_cost_usd,
+        ) = await self._summarize_dropped(state.summary, dropped)
+
+        replace_params = inspect.signature(self.store.replace_compacted_session).parameters
+        if "dropped_message_ids" in replace_params:
+            compacted = await self.store.replace_compacted_session(
+                state.tenant_id,
+                state.session_id,
+                new_summary,
+                retained,
+                state.compacted_count + 1,
+                summary_tokens=summary_tokens,
+                dropped_message_ids=[m.id for m in dropped],
+            )
+        else:
+            compacted = await self.store.replace_compacted_session(
+                state.tenant_id,
+                state.session_id,
+                new_summary,
+                retained,
+                state.compacted_count + 1,
+                summary_tokens=summary_tokens,
+            )
+
+        compacted = compacted.model_copy(
+            update={
+                "last_compaction_prompt_tokens": comp_prompt_tok,
+                "last_compaction_completion_tokens": comp_completion_tok,
+                "last_compaction_tokens": comp_total_tok,
+                "last_compaction_cost_usd": round(comp_cost_usd, 8),
+            }
         )
 
         safe_log(

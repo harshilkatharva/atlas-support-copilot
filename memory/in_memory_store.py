@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from gateway.exceptions import MemoryValidationError, TenantIsolationError
@@ -37,16 +39,18 @@ class InMemorySessionStore:
 
     def __init__(self) -> None:
         self._sessions: dict[tuple[str, str], SessionState] = {}
+        self._lock = asyncio.Lock()
 
     async def initialize_schema(self) -> None:
         return None
 
     async def get_session_state(self, tenant_id: str, session_id: str) -> SessionState:
         clean_tenant, clean_session = _validate_keys(tenant_id, session_id)
-        existing = self._sessions.get((clean_tenant, clean_session))
-        if existing is None:
-            return SessionState(tenant_id=clean_tenant, session_id=clean_session)
-        return _clone_state(existing)
+        async with self._lock:
+            existing = self._sessions.get((clean_tenant, clean_session))
+            if existing is None:
+                return SessionState(tenant_id=clean_tenant, session_id=clean_session)
+            return _clone_state(existing)
 
     async def append_messages(
         self,
@@ -56,22 +60,23 @@ class InMemorySessionStore:
     ) -> SessionState:
         clean_tenant, clean_session = _validate_keys(tenant_id, session_id)
         key = (clean_tenant, clean_session)
-        state = self._sessions.get(key)
-        if state is None:
-            state = SessionState(tenant_id=clean_tenant, session_id=clean_session)
-            self._sessions[key] = state
+        async with self._lock:
+            state = self._sessions.get(key)
+            if state is None:
+                state = SessionState(tenant_id=clean_tenant, session_id=clean_session)
+                self._sessions[key] = state
 
-        for msg in messages:
-            state.messages.append(
-                msg.model_copy(
-                    update={"tenant_id": clean_tenant, "session_id": clean_session},
-                    deep=True,
+            for msg in messages:
+                state.messages.append(
+                    msg.model_copy(
+                        update={"tenant_id": clean_tenant, "session_id": clean_session},
+                        deep=True,
+                    )
                 )
-            )
 
-        state.total_tokens = sum(m.token_count for m in state.messages) + state.summary_tokens
-        state.updated_at = datetime.now(UTC)
-        return _clone_state(state)
+            state.total_tokens = sum(m.token_count for m in state.messages) + state.summary_tokens
+            state.updated_at = datetime.now(UTC)
+            return _clone_state(state)
 
     async def replace_compacted_session(
         self,
@@ -81,6 +86,8 @@ class InMemorySessionStore:
         retained_messages: list[MemoryMessage],
         compaction_count: int,
         summary_tokens: int = 0,
+        *,
+        dropped_message_ids: Sequence[str] | None = None,
     ) -> SessionState:
         clean_tenant, clean_session = _validate_keys(tenant_id, session_id)
         key = (clean_tenant, clean_session)
@@ -92,18 +99,32 @@ class InMemorySessionStore:
             for m in retained_messages
         ]
         safe_summary_tokens = max(0, int(summary_tokens))
-        new_state = SessionState(
-            tenant_id=clean_tenant,
-            session_id=clean_session,
-            summary=summary,
-            summary_tokens=safe_summary_tokens,
-            messages=copied_retained,
-            total_tokens=sum(m.token_count for m in copied_retained) + safe_summary_tokens,
-            compacted_count=compaction_count,
-            updated_at=datetime.now(UTC),
-        )
-        self._sessions[key] = new_state
-        return _clone_state(new_state)
+        async with self._lock:
+            existing = self._sessions.get(key)
+            if dropped_message_ids is not None and existing is not None:
+                dropped_set = set(dropped_message_ids)
+                retained_set = {m.id for m in copied_retained}
+                concurrent_new = [
+                    m.model_copy(deep=True)
+                    for m in existing.messages
+                    if m.id not in dropped_set and m.id not in retained_set
+                ]
+                merged_messages = [*copied_retained, *concurrent_new]
+            else:
+                merged_messages = copied_retained
+
+            new_state = SessionState(
+                tenant_id=clean_tenant,
+                session_id=clean_session,
+                summary=summary,
+                summary_tokens=safe_summary_tokens,
+                messages=merged_messages,
+                total_tokens=sum(m.token_count for m in merged_messages) + safe_summary_tokens,
+                compacted_count=compaction_count,
+                updated_at=datetime.now(UTC),
+            )
+            self._sessions[key] = new_state
+            return _clone_state(new_state)
 
 
 __all__ = ["InMemorySessionStore"]

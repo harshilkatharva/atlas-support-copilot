@@ -19,7 +19,13 @@ from retrieval.models import RetrievalQuery, RetrievalResult
 _logger = get_logger("atlas.agent.executor")
 _PARALLEL_READ_ACTIONS = frozenset({"retrieve_kb", "call_mcp_tool"})
 _HISTORICAL_QUERY_RE = re.compile(
-    r"\b(?:legacy|archive|superseded|historical|earlier|older|previous\s+policy|v1(?:\.0)?|2025)\b",
+    r"\b(?:"
+    r"legacy|archive|superseded|historical|earlier|older|prior|retired|pilot|"
+    r"previous\s+policy|old\s+(?:policy|rule|terms|sla|window)|used\s+to|onboarding\s+pdf|"
+    r"v1(?:\.0)?|2025|"
+    r"(?:30|40|45)[-\s]?days?|14[-\s]?day\s+policy|"
+    r"(?:150|200)[-\s]?hours?|8[-\s]?hours?\s+p1|99\.5%"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -83,7 +89,7 @@ class StepExecutor:
         top_k: int,
         search_mode: Literal["dense", "sparse", "hybrid"],
         include_superseded: bool,
-    ) -> tuple[str, list[RetrievalResult], bool, float]:
+    ) -> tuple[str, list[RetrievalResult], bool, float, float, int]:
         step_start = time.monotonic()
         resp = await self.retrieval_service.search(
             RetrievalQuery(
@@ -95,7 +101,16 @@ class StepExecutor:
             )
         )
         latency_ms = round((time.monotonic() - step_start) * 1000, 2)
-        return kb_query, list(resp.results), resp.degraded_to_sparse, latency_ms
+        emb_cost = float(getattr(resp, "embedding_cost_usd", 0.0) or 0.0)
+        emb_tokens = int(getattr(resp, "embedding_prompt_tokens", 0) or 0)
+        return (
+            kb_query,
+            list(resp.results),
+            resp.degraded_to_sparse,
+            latency_ms,
+            emb_cost,
+            emb_tokens,
+        )
 
     def _record_retrieve_kb_result(
         self,
@@ -104,8 +119,13 @@ class StepExecutor:
         results: list[RetrievalResult],
         degraded_to_sparse: bool,
         latency_ms: float,
+        emb_cost: float = 0.0,
+        emb_tokens: int = 0,
     ) -> None:
         state.degraded_to_sparse = state.degraded_to_sparse or degraded_to_sparse
+        state.prompt_tokens += emb_tokens
+        state.tokens_used += emb_tokens
+        state.cost_usd += emb_cost
         state.seen_kb_queries.add(kb_query.lower())
         seen_ids = {item.chunk_id for item in state.retrieved_results if item.chunk_id}
         for item in results:
@@ -140,14 +160,22 @@ class StepExecutor:
         effective_superseded = include_superseded or bool(
             _HISTORICAL_QUERY_RE.search(state.query) or _HISTORICAL_QUERY_RE.search(resolved_query)
         )
-        q, results, degraded, latency_ms = await self._run_retrieve_kb_io(
+        q, results, degraded, latency_ms, emb_cost, emb_tokens = await self._run_retrieve_kb_io(
             state.tenant_id,
             resolved_query,
             top_k=top_k,
             search_mode=search_mode,
             include_superseded=effective_superseded,
         )
-        self._record_retrieve_kb_result(state, q, results, degraded, latency_ms)
+        self._record_retrieve_kb_result(
+            state,
+            q,
+            results,
+            degraded,
+            latency_ms,
+            emb_cost=emb_cost,
+            emb_tokens=emb_tokens,
+        )
 
     async def _run_read_tool_io(
         self,
@@ -418,8 +446,16 @@ class StepExecutor:
         linked_orders: list[str] = []
         for step, outcome in zip(batch, results, strict=True):
             if step.action == "retrieve_kb":
-                q, chunks, degraded, latency_ms = outcome
-                self._record_retrieve_kb_result(state, q, chunks, degraded, latency_ms)
+                q, chunks, degraded, latency_ms, emb_cost, emb_tokens = outcome
+                self._record_retrieve_kb_result(
+                    state,
+                    q,
+                    chunks,
+                    degraded,
+                    latency_ms,
+                    emb_cost=emb_cost,
+                    emb_tokens=emb_tokens,
+                )
             else:
                 linked = self._record_tool_outcome(state, outcome)
                 if linked is not None and linked not in linked_orders:

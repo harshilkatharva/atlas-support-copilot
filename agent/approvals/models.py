@@ -20,7 +20,7 @@ class ApprovalRecord(BaseModel):
     tool_name: Literal["draft_refund"] = "draft_refund"
     tool_args: dict[str, Any]
     idempotency_key: str
-    status: Literal["pending", "approved", "rejected"] = "pending"
+    status: Literal["pending", "executing", "execution_failed", "approved", "rejected"] = "pending"
     reviewer_id: str | None = None
     decision_comment: str | None = None
     draft_id: str | None = None

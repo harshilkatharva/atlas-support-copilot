@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
+
+from app.schemas import Citation
+from core.config import get_settings
 from eval.dataset import build_calibration_split, load_eval_dataset
 from eval.graders import grade_case
 from eval.judge import LLMJudge
@@ -20,11 +24,8 @@ from eval.models import (
     JudgeScore,
 )
 from eval.run_eval import run_evaluation
+from eval.runner import _render_report_markdown
 from eval.stats import compute_cohens_kappa, paired_bootstrap_delta, wilson_interval
-from pydantic import BaseModel
-
-from app.schemas import Citation
-from core.config import get_settings
 from gateway.llm.manager import LLMProviderManager
 from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
 from tests.unit.agent.conftest import DummyLLMProvider, make_sample_chunk
@@ -99,6 +100,10 @@ def test_load_eval_dataset_and_calibration_split_contracts() -> None:
     samples = build_calibration_split(cases)
     assert len(samples) >= 20 and all(isinstance(s, CalibrationSample) for s in samples)
     assert {s.human_pass for s in samples} == {True, False}
+    positives = [s for s in samples if s.human_pass]
+    negatives = [s for s in samples if not s.human_pass]
+    assert positives and all(s.candidate_answer != s.expected_answer_note for s in positives)
+    assert len({s.candidate_answer for s in negatives}) >= 3
 
 
 def test_wilson_interval_paired_bootstrap_and_cohens_kappa() -> None:
@@ -275,3 +280,42 @@ async def test_run_evaluation_dry_run_writes_report_and_json(tmp_path: Path) -> 
     for heading in ("Cohen's Kappa", "Wilson", "Version 1", "Version 2"):
         assert heading in report_text
     assert isinstance(json.loads(json_path.read_text(encoding="utf-8")), dict)
+
+
+def test_judge_score_passed_validator_enforces_threshold() -> None:
+    """JudgeScore.passed is deterministically derived from min(faithfulness, answer_correctness) >= 4."""
+    assert JudgeScore(faithfulness=5, answer_correctness=4, passed=False).passed is True
+    assert JudgeScore(faithfulness=5, answer_correctness=3, passed=True).passed is False
+
+
+async def test_render_report_markdown_preserves_v2_failures_alongside_many_v1_failures(
+    tmp_path: Path,
+) -> None:
+    """_render_report_markdown surfaces both v2 failure lines even with 12 v1 failures."""
+    base_data = await run_evaluation(
+        cases=load_eval_dataset()[:2],
+        trials=1,
+        dry_run=True,
+        report_path=tmp_path / "base_report.md",
+        json_path=tmp_path / "base_results.json",
+    )
+    v1_failures = [f"[v1 trial 1] case T{i:02d} failed citation_validity" for i in range(1, 13)]
+    v2_failures = [
+        "[v2 trial 1] case T98 failed abstention_accuracy",
+        "[v2 trial 2] case T99 failed tool_and_approval_contract",
+    ]
+    updated_failures = [*v1_failures, *v2_failures]
+    markdown = _render_report_markdown(
+        mode=base_data.mode,
+        dataset_size=base_data.dataset_size,
+        trials=base_data.trials,
+        calibration=base_data.calibration,
+        v1_summary=base_data.v1_summary,
+        v2_summary=base_data.v2_summary,
+        overall_delta=base_data.overall_delta_ci,
+        judge_delta=base_data.judge_delta_ci,
+        total_cost_usd=base_data.total_cost_usd,
+        failures_summary=updated_failures,
+    )
+    for v2_line in v2_failures:
+        assert v2_line in markdown

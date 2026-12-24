@@ -18,8 +18,13 @@ def _none_to_empty_list(value: Any) -> Any:
     return [] if value is None else value
 
 
+def _none_to_false(value: Any) -> bool:
+    return False if value is None else bool(value)
+
+
 _NonNullDict = Annotated[dict[str, Any], BeforeValidator(_none_to_empty_dict)]
 _NonNullStrList = Annotated[list[str], BeforeValidator(_none_to_empty_list)]
+_NonNullFalse = Annotated[bool, BeforeValidator(_none_to_false)]
 
 
 class PlanStep(BaseModel):
@@ -58,6 +63,7 @@ class NextStepDecision(BaseModel):
     tool_name: str | None = None
     tool_args: _NonNullDict = Field(default_factory=dict)
     question: str | None = None
+    skip_remaining_approvals: _NonNullFalse = False
 
 
 class AgentStepTrace(BaseModel):
@@ -134,6 +140,11 @@ class AgentState(BaseModel):
     seen_tool_calls: set[str] = Field(default_factory=set)
     degraded_to_sparse: bool = False
     validation_failed: bool = False
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    model: str = ""
+    provider: str = ""
+    fallback_used: bool = False
     status: Literal[
         "running",
         "completed",
@@ -144,6 +155,23 @@ class AgentState(BaseModel):
         "failed",
     ] = "running"
     cap_exceeded_reason: Literal["steps", "tokens", "wall_clock"] | None = None
+
+    def record_llm_response(self, response: Any) -> None:
+        """Accumulate token/cost usage and capture provider/model/fallback telemetry."""
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self.prompt_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
+            self.completion_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
+            self.tokens_used += int(getattr(usage, "total_tokens", 0) or 0)
+            self.cost_usd += float(getattr(usage, "cost_usd", 0.0) or 0.0)
+        resp_model = str(getattr(response, "model", "") or "").strip()
+        resp_provider = str(getattr(response, "provider", "") or "").strip()
+        if resp_model:
+            self.model = resp_model
+        if resp_provider:
+            self.provider = resp_provider
+        if bool(getattr(response, "fallback_used", False)):
+            self.fallback_used = True
 
 
 class AgentRunResult(BaseModel):
@@ -171,9 +199,15 @@ class AgentRunResult(BaseModel):
     tool_outputs: list[dict[str, Any]] = Field(default_factory=list)
     step_count: int = 0
     tokens_used: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
     cost_usd: float = 0.0
+    model: str = ""
+    provider: str = ""
+    fallback_used: bool = False
     latency_ms: float = 0.0
     degraded_to_sparse: bool = False
+    guardrail_triggered: bool = False
     user_pinned: bool = False
     pin_reason: str = ""
     session_summary: str = ""

@@ -16,10 +16,13 @@ from typing import Any
 DEFAULT_SECRET_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
     re.compile(r"sk-[a-zA-Z0-9_\-]{20,}"),
-    re.compile(r"(Bearer\s+)[a-zA-Z0-9._\-]{10,}", re.IGNORECASE),
+    re.compile(
+        r"(Bearer\s+)(?=[A-Za-z0-9._\-]*(?:[0-9._\-]|(?-i:[a-z][A-Z])))[A-Za-z0-9._\-]{10,}",
+        re.IGNORECASE,
+    ),
     re.compile(r"(postgresql(?:\+psycopg)?://[^:\s]+:)([^@\s]+)(@)", re.IGNORECASE),
     re.compile(
-        r"""(?i)(api[_-]?key|access[_-]?token|secret|password|authorization)\s*[:=]\s*['"]?([a-zA-Z0-9_\-\.]{8,})['"]?"""
+        r"""(?i)\b(api[_-]?key|access[_-]?token|secret|password|authorization)\s*[:=]\s*['"]?(?!(?:required|optional|disabled|enabled|credentials|configured|rotation|verified|provided)\b)(?![a-z]+(?:\s|$|[,;.)\]]))(?![a-zA-Z0-9_\-\.]+\s*\()([a-zA-Z0-9_\-\.]{8,})['"]?"""
     ),
 ]
 

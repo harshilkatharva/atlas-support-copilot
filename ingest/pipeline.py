@@ -52,6 +52,11 @@ class IngestionPipeline:
         """Ingest all KB files in kb_dir for a tenant or all tenants."""
         files = discover_kb_files(kb_dir, tenant_id)
         result = IngestResult()
+        start_cost = float(getattr(self.embedding_service, "total_cost_usd", 0.0) or 0.0)
+        start_usage = getattr(self.embedding_service, "total_usage", None)
+        start_tokens = (
+            int(start_usage.get("total_tokens", 0) or 0) if isinstance(start_usage, dict) else 0
+        )
 
         safe_log(
             _logger,
@@ -148,6 +153,14 @@ class IngestionPipeline:
                     file_path=str(file_path),
                 )
 
+        end_cost = float(getattr(self.embedding_service, "total_cost_usd", 0.0) or 0.0)
+        end_usage = getattr(self.embedding_service, "total_usage", None)
+        end_tokens = (
+            int(end_usage.get("total_tokens", 0) or 0) if isinstance(end_usage, dict) else 0
+        )
+        result.cost_usd = round(max(0.0, end_cost - start_cost), 8)
+        result.tokens_used = max(0, end_tokens - start_tokens)
+
         safe_log(
             _logger,
             logging.INFO,
@@ -156,6 +169,8 @@ class IngestionPipeline:
             documents_processed=result.documents_processed,
             chunks_created=result.chunks_created,
             skipped=result.skipped,
+            tokens_used=result.tokens_used,
+            cost_usd=result.cost_usd,
             errors=len(result.errors),
         )
         return result

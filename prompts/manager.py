@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +69,14 @@ class PromptTemplateManager:
             template = self.env.get_template(template_name)
         except jinja2.TemplateNotFound as err:
             raise FileNotFoundError(f"Prompt template not found: {template_name}") from err
-        return template.render(**context).strip()
+        render_context = dict(context)
+        render_context.setdefault("current_utc_date", datetime.now(UTC).date().isoformat())
+        return template.render(**render_context).strip()
+
+    @staticmethod
+    def _resolve_utc_date(current_utc_date: str | None) -> str:
+        clean = (current_utc_date or "").strip()
+        return clean or datetime.now(UTC).date().isoformat()
 
     def render_rag_chat_prompts(
         self,
@@ -79,6 +87,7 @@ class PromptTemplateManager:
         context_blocks: str | None = None,
         session_summary: str = "",
         structured_output: bool = True,
+        current_utc_date: str | None = None,
         version: str | None = None,
     ) -> tuple[str, str]:
         """Render and return `(system_prompt, user_prompt)` for grounded RAG chat."""
@@ -88,6 +97,7 @@ class PromptTemplateManager:
             version=version,
             tenant_id=tenant_id,
             structured_output=structured_output,
+            current_utc_date=self._resolve_utc_date(current_utc_date),
         )
         user_content = self.render_template(
             "rag_chat/user.jinja2",
@@ -165,6 +175,7 @@ class PromptTemplateManager:
         query: str,
         available_tools: list[Any],
         session_summary: str = "",
+        current_utc_date: str | None = None,
         version: str | None = None,
     ) -> tuple[str, str]:
         """Render and return `(system_prompt, user_prompt)` for inspectable agent planning."""
@@ -174,6 +185,7 @@ class PromptTemplateManager:
             version=version,
             tenant_id=tenant_id,
             available_tools=normalized_tools,
+            current_utc_date=self._resolve_utc_date(current_utc_date),
         )
         user_content = self.render_template(
             "agent_planner/user.jinja2",
@@ -193,6 +205,7 @@ class PromptTemplateManager:
         tool_outputs_text: str = "",
         available_tools: list[Any] | None = None,
         session_summary: str = "",
+        current_utc_date: str | None = None,
         version: str | None = None,
     ) -> tuple[str, str]:
         """Render and return `(system_prompt, user_prompt)` for observation-driven step refinement."""
@@ -202,6 +215,7 @@ class PromptTemplateManager:
             version=version,
             tenant_id=tenant_id,
             available_tools=normalized_tools,
+            current_utc_date=self._resolve_utc_date(current_utc_date),
         )
         user_content = self.render_template(
             "agent_refiner/user.jinja2",
@@ -222,6 +236,8 @@ class PromptTemplateManager:
         tool_outputs_text: str = "",
         session_summary: str = "",
         cap_reached_note: str = "",
+        approval_pending_note: str = "",
+        current_utc_date: str | None = None,
         version: str | None = None,
     ) -> tuple[str, str]:
         """Render and return `(system_prompt, user_prompt)` for final agent answer synthesis."""
@@ -229,6 +245,7 @@ class PromptTemplateManager:
             "agent_synthesizer/system.jinja2",
             version=version,
             tenant_id=tenant_id,
+            current_utc_date=self._resolve_utc_date(current_utc_date),
         )
         user_content = self.render_template(
             "agent_synthesizer/user.jinja2",
@@ -238,6 +255,7 @@ class PromptTemplateManager:
             tool_outputs_text=tool_outputs_text,
             session_summary=session_summary.strip(),
             cap_reached_note=cap_reached_note.strip(),
+            approval_pending_note=approval_pending_note.strip(),
         )
         return system_content, user_content
 
@@ -250,6 +268,8 @@ class PromptTemplateManager:
         context_blocks: str = "",
         tool_outputs_text: str = "",
         session_summary: str = "",
+        approval_pending_note: str = "",
+        current_utc_date: str | None = None,
         version: str | None = None,
     ) -> tuple[str, str]:
         """Render and return `(system_prompt, user_prompt)` for bounded evidence reflection."""
@@ -257,6 +277,7 @@ class PromptTemplateManager:
             "agent_reflector/system.jinja2",
             version=version,
             tenant_id=tenant_id,
+            current_utc_date=self._resolve_utc_date(current_utc_date),
         )
         user_content = self.render_template(
             "agent_reflector/user.jinja2",
@@ -266,6 +287,7 @@ class PromptTemplateManager:
             context_blocks=context_blocks,
             tool_outputs_text=tool_outputs_text,
             session_summary=session_summary.strip(),
+            approval_pending_note=approval_pending_note.strip(),
         )
         return system_content, user_content
 

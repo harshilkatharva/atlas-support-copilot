@@ -24,11 +24,11 @@ class ApprovalStoreProtocol(Protocol):
         *,
         tenant_id: str,
         approval_id: str,
-        target_status: Literal["approved", "rejected"],
+        target_status: Literal["executing", "approved", "rejected"],
         reviewer_id: str,
         decision_comment: str,
     ) -> ApprovalRecord:
-        """Atomically transition a `pending` checkpoint or raise 404/409 domain error."""
+        """Atomically transition a claimable checkpoint (`pending`/`execution_failed`) or raise 404/409."""
         ...
 
     async def record_execution_result(
@@ -37,8 +37,9 @@ class ApprovalStoreProtocol(Protocol):
         tenant_id: str,
         approval_id: str,
         draft_id: str | None,
+        status: Literal["approved", "execution_failed", "pending"] = "approved",
     ) -> ApprovalRecord:
-        """Persist the resulting `draft_id` on an approved checkpoint."""
+        """Persist `draft_id` and finalized/failed status on a claimed checkpoint."""
         ...
 
     async def list_pending(

@@ -6,6 +6,7 @@ import logging
 import time
 from typing import Any
 
+from agent.guards import ExecutionBudgetGuard
 from agent.models import AgentState, AgentStepTrace, ReflectionTrace, ReflectionVerdict
 from agent.synthesizer import AnswerSynthesizer
 from app.schemas import Citation
@@ -46,6 +47,8 @@ class EvidenceReflector:
         *,
         citations: list[Citation],
         session_state: SessionState | None = None,
+        budget_guard: ExecutionBudgetGuard | None = None,
+        run_start: float | None = None,
     ) -> tuple[GroundedAnswerOutput, list[Citation], ReflectionTrace]:
         """Audit `draft` up to `max_revisions` times against isolated KB/tool evidence."""
         initial_answer = draft.answer
@@ -76,6 +79,20 @@ class EvidenceReflector:
         session_summary = session_state.summary if session_state is not None else ""
 
         for _ in range(self.max_revisions):
+            if budget_guard is not None and run_start is not None:
+                cap = budget_guard.check_cap(state, run_start, pending_steps=0)
+                if cap in {"tokens", "wall_clock"}:
+                    state.traces.append(
+                        AgentStepTrace(
+                            step_number=len(state.traces) + 1,
+                            state="REFLECT",
+                            action="reflect",
+                            detail=f"Evidence reflection stopped on {cap} cap.",
+                            tokens_used=0,
+                            success=True,
+                        )
+                    )
+                    break
             step_start = time.monotonic()
             sys_prompt, user_prompt = self.prompt_manager.render_agent_reflector_prompts(
                 tenant_id=state.tenant_id,
@@ -84,6 +101,7 @@ class EvidenceReflector:
                 context_blocks=context_blocks,
                 tool_outputs_text=tool_outputs_text,
                 session_summary=session_summary,
+                approval_pending_note=AnswerSynthesizer.build_approval_pending_note(state),
             )
             messages: list[Any] = [
                 {"role": "system", "content": sys_prompt},
@@ -123,8 +141,7 @@ class EvidenceReflector:
                     )
                 )
                 break
-            state.tokens_used += llm_resp.usage.total_tokens
-            state.cost_usd += llm_resp.usage.cost_usd
+            state.record_llm_response(llm_resp)
 
             verdict = self._parse_verdict(llm_resp.parsed, llm_resp.content)
             elapsed_ms = round((time.monotonic() - step_start) * 1000, 2)

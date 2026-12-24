@@ -49,6 +49,30 @@ class AnswerSynthesizer:
             )
         return "\n\n".join(blocks)
 
+    @staticmethod
+    def build_approval_pending_note(state: AgentState) -> str:
+        """Build explicit pause notice whenever an approval gate has queued `draft_refund`."""
+        pending = state.pending_action
+        if state.status != "awaiting_approval" and pending is None:
+            return ""
+        if pending is None:
+            return (
+                "Refund draft execution is PAUSED pending mandatory human reviewer approval "
+                "before any refund can proceed."
+            )
+        details = [f"tool={pending.tool_name}", "review_status=pending_human_review"]
+        order_id = str(pending.tool_args.get("order_id") or "").strip()
+        if order_id:
+            details.append(f"order_id={order_id}")
+        amount = pending.tool_args.get("amount_usd")
+        if amount is not None:
+            details.append(f"amount_usd={amount}")
+        return (
+            "Action PAUSED pending mandatory human reviewer approval "
+            f"({', '.join(details)}). Clearly inform the customer that the refund draft "
+            "requires human review before execution."
+        )
+
     async def synthesize(
         self,
         state: AgentState,
@@ -77,6 +101,7 @@ class AnswerSynthesizer:
             tool_outputs_text=tool_outputs_text,
             session_summary=session_summary,
             cap_reached_note=cap_reached_note,
+            approval_pending_note=self.build_approval_pending_note(state),
         )
         messages: list[ChatMessage] = [ChatMessage(role="system", content=sys_prompt)]
         if session_state is not None:
@@ -91,8 +116,7 @@ class AnswerSynthesizer:
             messages,
             response_schema=GroundedAnswerOutput,
         )
-        state.tokens_used += llm_resp.usage.total_tokens
-        state.cost_usd += llm_resp.usage.cost_usd
+        state.record_llm_response(llm_resp)
 
         parsed = parse_structured_output(llm_resp.parsed, llm_resp.content)
         abstained = not parsed.sufficient_context
@@ -127,6 +151,7 @@ class AnswerSynthesizer:
         query: str,
         answer_text: str,
         parsed: GroundedAnswerOutput | None = None,
+        state: AgentState | None = None,
     ) -> tuple[str, bool]:
         """Persist user and assistant turns in session memory and return `(summary, compacted)`."""
         if self.memory_manager is None:
@@ -147,6 +172,17 @@ class AnswerSynthesizer:
                 kwargs["user_metadata"] = {"pin_reason": parsed.pin_reason}
 
         updated: SessionState = await self.memory_manager.add_turn(tenant_id, session_id, **kwargs)
+        if state is not None:
+            comp_prompt = int(getattr(updated, "last_compaction_prompt_tokens", 0) or 0)
+            comp_completion = int(getattr(updated, "last_compaction_completion_tokens", 0) or 0)
+            comp_tokens = int(
+                getattr(updated, "last_compaction_tokens", 0) or (comp_prompt + comp_completion)
+            )
+            comp_cost = float(getattr(updated, "last_compaction_cost_usd", 0.0) or 0.0)
+            state.prompt_tokens += comp_prompt
+            state.completion_tokens += comp_completion
+            state.tokens_used += comp_tokens
+            state.cost_usd += comp_cost
         compacted = updated.compacted_count > prev_compactions
         return updated.summary, compacted
 

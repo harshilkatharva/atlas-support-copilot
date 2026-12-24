@@ -46,4 +46,6 @@ async def get_tenant_budget_status(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Budget tracker is not initialized.",
         )
+    if getattr(budget_tracker, "store", None) is not None:
+        await budget_tracker.sync_from_store()
     return budget_tracker.get_status(ctx.tenant_id).model_dump(mode="json")

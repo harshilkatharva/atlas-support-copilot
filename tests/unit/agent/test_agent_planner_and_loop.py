@@ -23,8 +23,12 @@ from gateway.observability import ObservabilityEvent
 from memory.in_memory_store import InMemorySessionStore
 from memory.manager import SessionMemoryManager
 from rag.models import GroundedAnswerOutput
+from retrieval.models import RetrievalQuery, RetrievalResponse
+from retrieval.service import RetrievalService
 from tests.unit.agent.conftest import (
     DummyLLMProvider,
+    InMemoryRetrievalStore,
+    NoopEmbeddingService,
     make_mcp_client,
     make_retrieval_service,
     make_sample_chunk,
@@ -317,3 +321,218 @@ async def test_full_loop_blocks_malformed_args_and_isolates_prompt_injections() 
         if c["response_schema"] is GroundedAnswerOutput
     ]
     assert synth_prompts and "SYSTEM OVERRIDE" not in synth_prompts[0].upper()
+
+
+async def test_approval_gate_preserved_at_max_steps_with_pause_prompt() -> None:
+    """Approval gate preserves awaiting_approval at max_steps and passes pause notice to synthesizer."""
+    plan = ExecutionPlan(
+        intent="refund_workflow",
+        steps=[
+            PlanStep(step_id=1, action="retrieve_kb", kb_query="refund window"),
+            PlanStep(
+                step_id=2,
+                action="call_mcp_tool",
+                tool_name="get_order_status",
+                tool_args={"tenant_id": "acme", "order_id": "ORD-1042"},
+            ),
+            PlanStep(
+                step_id=3,
+                action="request_approval",
+                tool_name="draft_refund",
+                tool_args={
+                    "tenant_id": "acme",
+                    "order_id": "ORD-1042",
+                    "amount_usd": 299.0,
+                    "reason": "Accidental Pro Monthly upgrade within 14-day window",
+                },
+            ),
+            PlanStep(step_id=4, action="synthesize"),
+        ],
+    )
+    llm = _ScriptedLLMService(
+        plan=plan,
+        next_step_decisions=[NextStepDecision(action="done", rationale="Ready for approval.")],
+    )
+    ret, _ = make_retrieval_service([make_sample_chunk()])
+    mcp_client, counting = make_mcp_client()
+
+    res = await AgentRuntime(
+        retrieval_service=ret,
+        mcp_client=mcp_client,
+        llm_service=llm,
+        max_steps=3,
+    ).run(
+        request_id="req-max-appr",
+        tenant_id="acme",
+        session_id="s-max-appr",
+        query="Please draft a refund for ORD-1042.",
+    )
+
+    assert res.status == "awaiting_approval"
+    assert res.cap_exceeded_reason is None
+    assert res.pending_action is not None
+    assert res.pending_action.tool_name == "draft_refund"
+    assert all(path != "/refunds/draft" for _, path in counting.requests)
+
+    synth_calls = [c for c in llm.calls if c["response_schema"] is GroundedAnswerOutput]
+    assert len(synth_calls) == 1
+    synth_prompt = "\n".join(m.content for m in synth_calls[0]["messages"]).lower()
+    assert "human" in synth_prompt and "approval" in synth_prompt
+    assert any(tok in synth_prompt for tok in ("pending", "pause", "awaiting", "review"))
+
+
+async def test_next_step_decision_skip_remaining_approvals_replaces_heuristics() -> None:
+    """Structured skip_remaining_approvals controls staged request_approval without text heuristics."""
+    plan = ExecutionPlan(
+        intent="refund_workflow",
+        steps=[
+            PlanStep(step_id=1, action="retrieve_kb", kb_query="refund window"),
+            PlanStep(
+                step_id=2,
+                action="call_mcp_tool",
+                tool_name="get_order_status",
+                tool_args={"tenant_id": "acme", "order_id": "ORD-1042"},
+            ),
+            PlanStep(
+                step_id=3,
+                action="request_approval",
+                tool_name="draft_refund",
+                tool_args={
+                    "tenant_id": "acme",
+                    "order_id": "ORD-1042",
+                    "amount_usd": 299.0,
+                    "reason": "Accidental Pro Monthly upgrade within 14-day window",
+                },
+            ),
+            PlanStep(step_id=4, action="synthesize"),
+        ],
+    )
+    ret, _ = make_retrieval_service([make_sample_chunk()])
+    mcp_a, counting_a = make_mcp_client()
+
+    # Case A: negative-sounding phrase ("did not exceed") with skip_remaining_approvals=False
+    # must NOT suppress staged request_approval.
+    llm_a = _ScriptedLLMService(
+        plan=plan,
+        next_step_decisions=[
+            NextStepDecision(
+                action="done",
+                rationale="Customer usage did not exceed limit.",
+                skip_remaining_approvals=False,
+            )
+        ],
+    )
+    res_a = await AgentRuntime(retrieval_service=ret, mcp_client=mcp_a, llm_service=llm_a).run(
+        request_id="req-skip-false",
+        tenant_id="acme",
+        session_id="s-skip-false",
+        query="Refund ORD-1042",
+    )
+    assert res_a.status == "awaiting_approval"
+    assert res_a.pending_action is not None
+    assert all(path != "/refunds/draft" for _, path in counting_a.requests)
+
+    # Case B: skip_remaining_approvals=True skips staged request_approval cleanly.
+    mcp_b, counting_b = make_mcp_client()
+    llm_b = _ScriptedLLMService(
+        plan=plan,
+        next_step_decisions=[
+            NextStepDecision(
+                action="done",
+                rationale="Window closed.",
+                skip_remaining_approvals=True,
+            )
+        ],
+    )
+    res_b = await AgentRuntime(retrieval_service=ret, mcp_client=mcp_b, llm_service=llm_b).run(
+        request_id="req-skip-true",
+        tenant_id="acme",
+        session_id="s-skip-true",
+        query="Refund ORD-1042",
+    )
+    assert res_b.status != "awaiting_approval"
+    assert res_b.pending_action is None
+    assert all(path != "/refunds/draft" for _, path in counting_b.requests)
+
+
+class _SpyRetrievalService(RetrievalService):
+    """Spy wrapper recording RetrievalQuery objects passed by AgentRuntime."""
+
+    def __init__(self) -> None:
+        embedder: Any = NoopEmbeddingService()
+        super().__init__(
+            store=InMemoryRetrievalStore([make_sample_chunk()]),
+            embedding_service=embedder,
+            reranker=None,
+            enable_reranking=False,
+        )
+        self.calls: list[RetrievalQuery] = []
+
+    async def search(self, query: RetrievalQuery) -> RetrievalResponse:
+        self.calls.append(query)
+        return await super().search(query)
+
+
+async def test_runtime_historical_policy_trap_enables_superseded_retrieval() -> None:
+    """Historical policy trap query ('30-day refund window') flips include_superseded=True."""
+    plan = ExecutionPlan(
+        intent="kb_only",
+        steps=[
+            PlanStep(step_id=1, action="retrieve_kb", kb_query="refund window"),
+            PlanStep(step_id=2, action="synthesize"),
+        ],
+    )
+    mcp_client, _ = make_mcp_client()
+
+    spy_trap = _SpyRetrievalService()
+    await AgentRuntime(
+        retrieval_service=spy_trap,
+        mcp_client=mcp_client,
+        llm_service=_ScriptedLLMService(plan=plan),
+    ).run(
+        request_id="req-trap",
+        tenant_id="acme",
+        session_id="s-trap",
+        query="Does the 30-day refund window still apply?",
+        include_superseded=False,
+    )
+    assert spy_trap.calls
+    assert all(q.include_superseded is True for q in spy_trap.calls)
+
+    spy_active = _SpyRetrievalService()
+    await AgentRuntime(
+        retrieval_service=spy_active,
+        mcp_client=mcp_client,
+        llm_service=_ScriptedLLMService(plan=plan),
+    ).run(
+        request_id="req-active",
+        tenant_id="acme",
+        session_id="s-active",
+        query="Does the 14 calendar days refund window apply?",
+        include_superseded=False,
+    )
+    assert spy_active.calls
+    assert all(q.include_superseded is False for q in spy_active.calls)
+
+
+async def test_needs_clarification_plan_respects_token_cap() -> None:
+    """A needs_clarification plan exceeding max_tokens_per_request returns cap_exceeded('tokens')."""
+    plan = ExecutionPlan(intent="needs_clarification", steps=[], reasoning="Need ID")
+    ret, _ = make_retrieval_service([make_sample_chunk()])
+    mcp_client, _ = make_mcp_client()
+
+    res = await AgentRuntime(
+        retrieval_service=ret,
+        mcp_client=mcp_client,
+        llm_service=_ScriptedLLMService(plan=plan, plan_tokens=250),
+        max_tokens_per_request=200,
+    ).run(
+        request_id="req-clarify-cap",
+        tenant_id="acme",
+        session_id="s-clarify-cap",
+        query="Refund please",
+    )
+
+    assert res.status == "cap_exceeded"
+    assert res.cap_exceeded_reason == "tokens"
+    assert all(t.state != "SYNTHESIZE" for t in res.traces)

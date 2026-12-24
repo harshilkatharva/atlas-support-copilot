@@ -72,7 +72,9 @@ CREATE INDEX IF NOT EXISTS idx_kb_chunks_embedding_hnsw
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_tsv_gin ON kb_chunks USING gin (tsv);
 
 ALTER TABLE kb_documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kb_documents FORCE ROW LEVEL SECURITY;
 ALTER TABLE kb_chunks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kb_chunks FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS kb_documents_tenant_isolation ON kb_documents;
 CREATE POLICY kb_documents_tenant_isolation ON kb_documents

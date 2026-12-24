@@ -8,6 +8,11 @@ Execution limit notice:
 {{ cap_reached_note }}
 
 {% endif %}
+{% if approval_pending_note %}
+Approval gate status:
+{{ approval_pending_note }}
+
+{% endif %}
 Retrieved knowledge base context:
 {{ context_blocks if context_blocks else "(none)" }}
 

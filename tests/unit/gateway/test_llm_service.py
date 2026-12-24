@@ -18,6 +18,7 @@ from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
 from gateway.llm.protocol import LLMProvider
 from gateway.observability import ObservabilityEvent
 from gateway.resilience import RetryPolicy
+from tests.unit.agent.conftest import DummyLLMProvider
 
 
 class _TransientLLMError(TimeoutError):
@@ -444,3 +445,12 @@ async def test_google_llm_provider_and_manager_stream_usage_cost_and_logging(
         assert getattr(rec, "cost_usd", 0.0) > 0.0
     finally:
         reset_settings()
+
+
+def test_llm_manager_default_and_disabled_circuit_breaker_lifecycle() -> None:
+    """LLMProviderManager initializes a default circuit_breaker unless circuit_breaker=None disables it."""
+    default_manager = LLMProviderManager(provider=DummyLLMProvider())
+    assert default_manager.circuit_breaker is not None
+
+    disabled_manager = LLMProviderManager(provider=DummyLLMProvider(), circuit_breaker=None)
+    assert disabled_manager.circuit_breaker is None

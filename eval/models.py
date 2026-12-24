@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 EvalCategory = Literal[
     "rag_basic",
@@ -53,6 +53,11 @@ class JudgeScore(BaseModel):
     answer_correctness: int = Field(ge=1, le=5)
     passed: bool
     rationale: str = ""
+
+    @model_validator(mode="after")
+    def _enforce_rubric_pass(self) -> JudgeScore:
+        self.passed = self.faithfulness >= 4 and self.answer_correctness >= 4
+        return self
 
 
 class CalibrationSample(BaseModel):

@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     ingest_chunk_size: int = 450
     ingest_chunk_overlap: int = 60
     ingest_embedding_batch_size: int = 32
+    ingest_kb_root: str = "kb"
+    ingest_admin_api_key: str | None = None
 
     # --- Embedding Resilience & Cache ---
     embedding_max_retries: int = 3
@@ -80,6 +82,7 @@ class Settings(BaseSettings):
     # --- Infrastructure & Multi-Tenancy ---
     log_level: str = "INFO"
     database_url: str = "postgresql+psycopg://atlas:atlas@postgres:5432/atlas"
+    database_admin_url: str | None = None
     mock_api_url: str = "http://mock_api:8001"
     registered_tenants: list[str] = Field(
         default_factory=lambda: ["acme", "globex", "initech", "soylent"]
@@ -93,11 +96,19 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    @staticmethod
+    def _to_psycopg_dsn(dsn: str) -> str:
+        if dsn.startswith("postgresql+psycopg://"):
+            return "postgresql://" + dsn.removeprefix("postgresql+psycopg://")
+        return dsn
+
     def psycopg_dsn(self) -> str:
-        """Return a psycopg3-compatible PostgreSQL connection URI."""
-        if self.database_url.startswith("postgresql+psycopg://"):
-            return "postgresql://" + self.database_url.removeprefix("postgresql+psycopg://")
-        return self.database_url
+        """Return a psycopg3-compatible PostgreSQL connection URI for runtime queries."""
+        return self._to_psycopg_dsn(self.database_url)
+
+    def admin_psycopg_dsn(self) -> str:
+        """Return psycopg3-compatible PostgreSQL URI for privileged DDL/schema init."""
+        return self._to_psycopg_dsn(self.database_admin_url or self.database_url)
 
 
 @lru_cache

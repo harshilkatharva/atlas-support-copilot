@@ -9,6 +9,11 @@ Retrieved knowledge base context:
 Verified MCP tool outputs:
 {{ tool_outputs_text if tool_outputs_text else "(none)" }}
 
+{% if approval_pending_note %}
+Approval gate status:
+{{ approval_pending_note }}
+
+{% endif %}
 Customer request:
 {{ query }}
 

@@ -105,6 +105,8 @@ class EmbeddingProviderManager:
         self.total_usage: dict[str, int] = {"prompt_tokens": 0, "total_tokens": 0}
         self.pricing_calculator = pricing_calculator or PricingCalculator()
         self.total_cost_usd: float = 0.0
+        self.last_request_cost_usd: float = 0.0
+        self.last_request_tokens: int = 0
 
     def _init_default_providers(self) -> dict[str, EmbeddingProvider]:
         """Initialize configured default hosted embedding providers."""
@@ -278,6 +280,8 @@ class EmbeddingProviderManager:
                 prompt_tokens=request_prompt_tokens,
                 completion_tokens=0,
             )
+            self.last_request_cost_usd = round(request_cost_usd, 8)
+            self.last_request_tokens = request_prompt_tokens
             self.total_cost_usd = round(self.total_cost_usd + request_cost_usd, 8)
 
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
@@ -308,8 +312,13 @@ class EmbeddingProviderManager:
             )
             raise
 
-    async def embed_query(self, query: str, *, provider: str | None = None) -> list[float]:
-        """Embed a single search query with deterministic LRU caching."""
+    async def embed_query_with_usage(
+        self,
+        query: str,
+        *,
+        provider: str | None = None,
+    ) -> tuple[list[float], float, int]:
+        """Embed a single search query and return `(vector, cost_usd, prompt_tokens)`."""
         clean_query = query.strip()
         if not clean_query:
             raise ValueError("Query cannot be empty.")
@@ -324,6 +333,8 @@ class EmbeddingProviderManager:
         if self._cache_maxsize > 0 and cache_key in self._query_cache:
             self.cache_hits += 1
             self._query_cache.move_to_end(cache_key)
+            self.last_request_cost_usd = 0.0
+            self.last_request_tokens = 0
             safe_log(
                 _logger,
                 logging.DEBUG,
@@ -332,7 +343,7 @@ class EmbeddingProviderManager:
                 provider=active_provider.provider_name,
                 model=self.model,
             )
-            return list(self._query_cache[cache_key])
+            return list(self._query_cache[cache_key]), 0.0, 0
 
         self.cache_misses += 1
         vectors = await self.embed_documents(
@@ -342,6 +353,8 @@ class EmbeddingProviderManager:
             normalize=True,
         )
         vec = vectors[0]
+        cost_usd = self.last_request_cost_usd
+        prompt_tokens = self.last_request_tokens
 
         if self._cache_maxsize > 0:
             self._query_cache[cache_key] = list(vec)
@@ -349,7 +362,12 @@ class EmbeddingProviderManager:
             while len(self._query_cache) > self._cache_maxsize:
                 self._query_cache.popitem(last=False)
 
-        return list(vec)
+        return list(vec), cost_usd, prompt_tokens
+
+    async def embed_query(self, query: str, *, provider: str | None = None) -> list[float]:
+        """Embed a single search query with deterministic LRU caching."""
+        vec, _, _ = await self.embed_query_with_usage(query, provider=provider)
+        return vec
 
 
 EmbeddingService = EmbeddingProviderManager

@@ -32,7 +32,12 @@ from memory.protocol import SessionStoreProtocol
 from retrieval.pgvector_store import PGVectorStoreAdapter
 from retrieval.service import RetrievalService
 
-from .dependencies import RuntimeOverrides, configure_runtime_overrides, initialize_app_state
+from .dependencies import (
+    RuntimeOverrides,
+    close_app_state,
+    configure_runtime_overrides,
+    initialize_app_state,
+)
 from .routes import (
     approvals_router,
     chat_router,
@@ -48,7 +53,10 @@ _STATIC_DIR = Path(__file__).parent / "static"
 @asynccontextmanager
 async def _lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     await initialize_app_state(fastapi_app)
-    yield
+    try:
+        yield
+    finally:
+        await close_app_state(fastapi_app)
 
 
 def _register_middleware_and_handlers(fastapi_app: FastAPI) -> None:

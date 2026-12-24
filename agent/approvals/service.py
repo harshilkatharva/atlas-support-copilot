@@ -107,13 +107,16 @@ class ApprovalService:
         if not clean_reviewer or not clean_desc:
             raise ToolValidationError("reviewer_id and description must be non-empty.")
 
-        target_status: Literal["approved", "rejected"] = (
+        final_decision: Literal["approved", "rejected"] = (
             "approved" if decision == "approve" else "rejected"
+        )
+        claim_status: Literal["executing", "rejected"] = (
+            "executing" if final_decision == "approved" else "rejected"
         )
         claimed = await self.store.claim_pending_decision(
             tenant_id=tenant_id,
             approval_id=approval_id,
-            target_status=target_status,
+            target_status=claim_status,
             reviewer_id=clean_reviewer,
             decision_comment=clean_desc,
         )
@@ -122,32 +125,53 @@ class ApprovalService:
         draft_id: str | None = None
         tool_output: dict[str, Any] | None = None
 
-        if target_status == "approved":
+        if final_decision == "approved":
             call_args = {
                 **claimed.tool_args,
                 "tenant_id": claimed.tenant_id,
                 "idempotency_key": claimed.idempotency_key,
             }
-            call_result = await self.mcp_client.call_tool("draft_refund", call_args)
-            if isinstance(call_result, MCPToolCallResult):
-                tool_output = dict(call_result.data)
-            else:
-                tool_output = dict(call_result)
-            raw_draft = tool_output.get("draft_id")
-            if not raw_draft and isinstance(tool_output.get("data"), dict):
-                raw_draft = tool_output["data"].get("draft_id")
-            draft_id = str(raw_draft) if raw_draft else None
-            await self.store.record_execution_result(
-                tenant_id=claimed.tenant_id,
-                approval_id=claimed.approval_id,
-                draft_id=draft_id,
-            )
+            try:
+                call_result = await self.mcp_client.call_tool("draft_refund", call_args)
+                if isinstance(call_result, MCPToolCallResult):
+                    tool_output = dict(call_result.data)
+                else:
+                    tool_output = dict(call_result)
+                raw_draft = tool_output.get("draft_id")
+                if not raw_draft and isinstance(tool_output.get("data"), dict):
+                    raw_draft = tool_output["data"].get("draft_id")
+                draft_id = str(raw_draft) if raw_draft else None
+                await self.store.record_execution_result(
+                    tenant_id=claimed.tenant_id,
+                    approval_id=claimed.approval_id,
+                    draft_id=draft_id,
+                    status="approved",
+                )
+            except Exception:
+                try:
+                    await self.store.record_execution_result(
+                        tenant_id=claimed.tenant_id,
+                        approval_id=claimed.approval_id,
+                        draft_id=None,
+                        status="execution_failed",
+                    )
+                except Exception:
+                    safe_log(
+                        _logger,
+                        logging.WARNING,
+                        "Failed to mark approval checkpoint as execution_failed after tool error",
+                        event=ObservabilityEvent.APPROVAL_DECIDED,
+                        request_id=claimed.request_id,
+                        tenant_id=claimed.tenant_id,
+                        approval_id=claimed.approval_id,
+                    )
+                raise
 
         await self._pin_decision_to_session(
             tenant_id=claimed.tenant_id,
             session_id=claimed.session_id,
             approval_id=claimed.approval_id,
-            decision=target_status,
+            decision=final_decision,
             reviewer_id=clean_reviewer,
             description=clean_desc,
             draft_id=draft_id,
@@ -156,13 +180,13 @@ class ApprovalService:
         safe_log(
             _logger,
             logging.INFO,
-            f"Finalized approval checkpoint decision={target_status}",
+            f"Finalized approval checkpoint decision={final_decision}",
             event=ObservabilityEvent.APPROVAL_DECIDED,
             request_id=claimed.request_id,
             tenant_id=claimed.tenant_id,
             session_id=claimed.session_id,
             approval_id=claimed.approval_id,
-            decision=target_status,
+            decision=final_decision,
             reviewer_id=clean_reviewer,
             draft_id=draft_id,
         )
@@ -171,8 +195,8 @@ class ApprovalService:
             approval_id=claimed.approval_id,
             tenant_id=claimed.tenant_id,
             session_id=claimed.session_id,
-            status="completed" if target_status == "approved" else "rejected",
-            decision=target_status,
+            status="completed" if final_decision == "approved" else "rejected",
+            decision=final_decision,
             reviewer_id=clean_reviewer,
             description=clean_desc,
             draft_id=draft_id,

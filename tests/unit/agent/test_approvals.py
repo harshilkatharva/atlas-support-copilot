@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
@@ -20,6 +21,7 @@ from gateway.exceptions import (
     ApprovalConflictError,
     ApprovalError,
     ApprovalNotFoundError,
+    ToolTimeoutError,
     ToolValidationError,
 )
 from memory.in_memory_store import InMemorySessionStore
@@ -204,3 +206,83 @@ async def test_approval_reject_skips_draft_refund_and_concurrent_decide_is_atomi
     conflicts = [o for o in outcomes if isinstance(o, ApprovalConflictError)]
     assert len(successes) == 1 and len(conflicts) == 1
     assert len(counting.requests) == 1
+
+
+async def test_approval_recovers_after_transient_draft_refund_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient draft_refund failure marks execution_failed, skips pinning, and allows retry."""
+    store = InMemoryApprovalStore()
+    mcp_client, counting = make_mcp_client()
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    svc = ApprovalService(store=store, mcp_client=mcp_client, memory_manager=memory)
+
+    real_call_tool = mcp_client.call_tool
+    draft_attempts = 0
+
+    async def _flaky_call_tool(tool_name: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal draft_attempts
+        if tool_name == "draft_refund":
+            draft_attempts += 1
+            if draft_attempts == 1:
+                raise ToolTimeoutError(
+                    "Transient timeout calling draft_refund", tool_name="draft_refund"
+                )
+        return await real_call_tool(tool_name, *args, **kwargs)
+
+    monkeypatch.setattr(mcp_client, "call_tool", _flaky_call_tool)
+
+    rec = await svc.create_checkpoint(
+        tenant_id="acme",
+        session_id="app-recover",
+        request_id="req-recover",
+        tool_args={
+            "tenant_id": "acme",
+            "order_id": "ORD-1042",
+            "amount_usd": 299.0,
+            "reason": "Accidental Pro Monthly upgrade within 14 days",
+        },
+        agent_state={"step_count": 3},
+    )
+
+    with pytest.raises(ToolTimeoutError):
+        await svc.decide(
+            tenant_id="acme",
+            approval_id=rec.approval_id,
+            decision="approve",
+            reviewer_id="rev-1",
+            description="Verified SLA window",
+        )
+
+    # No false approval decision may be pinned on failed tool execution.
+    ctx_failed = await memory.get_context("acme", "app-recover")
+    assert not any(m.pinned for m in ctx_failed.messages)
+    assert not any("approved" in m.content.lower() for m in ctx_failed.messages)
+
+    pending = await svc.list_pending("acme")
+    assert len(pending) == 1
+    assert pending[0].approval_id == rec.approval_id
+    assert pending[0].status == "execution_failed"
+
+    # Retrying approval succeeds once, sets completed, produces draft_id, and pins once.
+    res = await svc.decide(
+        tenant_id="acme",
+        approval_id=rec.approval_id,
+        decision="approve",
+        reviewer_id="rev-1",
+        description="Verified SLA window",
+    )
+    assert isinstance(res, ApprovalDecisionResponse)
+    assert res.status == "completed"
+    assert res.decision == "approved"
+    assert res.draft_id
+    assert len(counting.requests) == 1
+    assert counting.requests[0] == ("POST", "/refunds/draft")
+    assert await svc.list_pending("acme") == []
+
+    ctx_done = await memory.get_context("acme", "app-recover")
+    pinned = [m for m in ctx_done.messages if m.pinned]
+    assert len(pinned) == 1
+    assert "approved" in pinned[0].content.lower()
+    assert str(res.draft_id) in pinned[0].content
+    assert "Verified SLA window" in pinned[0].content

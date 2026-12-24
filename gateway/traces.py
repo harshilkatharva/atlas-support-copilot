@@ -61,7 +61,7 @@ class RequestTraceRecord(BaseModel):
     request_id: str
     tenant_id: str
     session_id: str = "default"
-    mode: Literal["rag", "agent"] = "rag"
+    mode: Literal["rag", "agent", "ingest"] = "rag"
     model: str = ""
     provider: str = ""
     prompt_tokens: int = 0
@@ -272,26 +272,34 @@ class PostgresTraceStore:
                     await cur.execute(sql, (clean_tenant, safe_limit))
                     rows = await cur.fetchall()
                 await self._commit_if_supported(conn)
-            return [
-                RequestTraceRecord(
-                    request_id=str(row[0]),
-                    tenant_id=str(row[1]),
-                    session_id=str(row[2]),
-                    mode="agent" if str(row[3]) == "agent" else "rag",
-                    model=str(row[4]),
-                    provider=str(row[5]),
-                    prompt_tokens=int(row[6] or 0),
-                    completion_tokens=int(row[7] or 0),
-                    total_tokens=int(row[8] or 0),
-                    latency_ms=float(row[9] or 0.0),
-                    cost_usd=float(row[10] or 0.0),
-                    fallback_used=bool(row[11]),
-                    guardrail_triggered=bool(row[12]),
-                    status=str(row[13]),
-                    created_at=row[14] if isinstance(row[14], datetime) else datetime.now(UTC),
+            result_rows: list[RequestTraceRecord] = []
+            for row in rows:
+                raw_mode = str(row[3])
+                resolved_mode: Literal["rag", "agent", "ingest"] = (
+                    "agent"
+                    if raw_mode == "agent"
+                    else ("ingest" if raw_mode == "ingest" else "rag")
                 )
-                for row in rows
-            ]
+                result_rows.append(
+                    RequestTraceRecord(
+                        request_id=str(row[0]),
+                        tenant_id=str(row[1]),
+                        session_id=str(row[2]),
+                        mode=resolved_mode,
+                        model=str(row[4]),
+                        provider=str(row[5]),
+                        prompt_tokens=int(row[6] or 0),
+                        completion_tokens=int(row[7] or 0),
+                        total_tokens=int(row[8] or 0),
+                        latency_ms=float(row[9] or 0.0),
+                        cost_usd=float(row[10] or 0.0),
+                        fallback_used=bool(row[11]),
+                        guardrail_triggered=bool(row[12]),
+                        status=str(row[13]),
+                        created_at=row[14] if isinstance(row[14], datetime) else datetime.now(UTC),
+                    )
+                )
+            return result_rows
         except Exception as err:
             self._handle_db_error(err, "list_traces")
 

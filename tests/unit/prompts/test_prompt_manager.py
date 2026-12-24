@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import jinja2
@@ -139,3 +140,95 @@ def test_prompt_manager_strict_undefined_missing_template_and_versioning(tmp_pat
 
     with pytest.raises(FileNotFoundError):
         manager.get_metadata("v99")
+
+
+def test_prompt_manager_injects_current_utc_date_default_and_override() -> None:
+    """RAG and agent prompt renderers inject current UTC date by default and respect explicit override."""
+    manager = PromptTemplateManager()
+    today_utc = datetime.now(UTC).date().isoformat()
+    override_date = "2026-12-24"
+    tools = [{"name": "get_order_status", "description": "Fetch order"}]
+    ctx = '<untrusted_source_context doc_id="acme-refund-v2">14 calendar days.</untrusted_source_context>'
+
+    default_prompts = (
+        manager.render_rag_chat_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            context=ctx,
+            session_summary="",
+        )[0],
+        manager.render_agent_planner_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            available_tools=tools,
+            session_summary="",
+        )[0],
+        manager.render_agent_refiner_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            context_blocks=ctx,
+            tool_outputs_text="none",
+            available_tools=tools,
+            session_summary="",
+        )[0],
+        manager.render_agent_synthesizer_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            context_blocks=ctx,
+            tool_outputs_text="none",
+            session_summary="",
+        )[0],
+        manager.render_agent_reflector_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            draft_answer="14 calendar days.",
+            context_blocks=ctx,
+            tool_outputs_text="none",
+        )[0],
+    )
+    for sys_prompt in default_prompts:
+        assert today_utc in sys_prompt
+
+    override_prompts = (
+        manager.render_rag_chat_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            context=ctx,
+            session_summary="",
+            current_utc_date=override_date,
+        )[0],
+        manager.render_agent_planner_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            available_tools=tools,
+            session_summary="",
+            current_utc_date=override_date,
+        )[0],
+        manager.render_agent_refiner_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            context_blocks=ctx,
+            tool_outputs_text="none",
+            available_tools=tools,
+            session_summary="",
+            current_utc_date=override_date,
+        )[0],
+        manager.render_agent_synthesizer_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            context_blocks=ctx,
+            tool_outputs_text="none",
+            session_summary="",
+            current_utc_date=override_date,
+        )[0],
+        manager.render_agent_reflector_prompts(
+            tenant_id="acme",
+            query="Refund window?",
+            draft_answer="14 calendar days.",
+            context_blocks=ctx,
+            tool_outputs_text="none",
+            current_utc_date=override_date,
+        )[0],
+    )
+    for sys_prompt in override_prompts:
+        assert override_date in sys_prompt

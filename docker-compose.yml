@@ -9,6 +9,7 @@ services:
       - "5432:5432"
     volumes:
       - atlas_pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-atlas} -d ${POSTGRES_DB:-atlas}"]
       interval: 30s
@@ -38,19 +39,47 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
     environment:
       LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
       CHAT_MODEL: ${CHAT_MODEL:-gemini-3.5-flash-lite}
       JUDGE_MODEL: ${JUDGE_MODEL:-gemini-3.1-flash-lite}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://atlas:atlas@postgres:5432/atlas}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://atlas_app:atlas_app@postgres:5432/atlas}
+      DATABASE_ADMIN_URL: ${DATABASE_ADMIN_URL:-postgresql+psycopg://atlas:atlas@postgres:5432/atlas}
       MOCK_API_URL: ${MOCK_API_URL:-http://mock_api:8001}
       FALLBACK_PROVIDER: ${FALLBACK_PROVIDER:-ollama}
       FALLBACK_BASE_URL: ${FALLBACK_BASE_URL:-http://ollama:11434/v1}
       FALLBACK_MODEL: ${FALLBACK_MODEL:-qwen2.5:3b}
       RERANKER_PROVIDER: ${RERANKER_PROVIDER:-local}
       RERANKER_MODEL: ${RERANKER_MODEL:-cross-encoder/ms-marco-MiniLM-L-6-v2}
+      SESSION_MAX_MESSAGES: ${SESSION_MAX_MESSAGES:-20}
+      SESSION_MAX_TOKENS: ${SESSION_MAX_TOKENS:-5000}
+      SESSION_COMPACT_RATIO: ${SESSION_COMPACT_RATIO:-0.5}
+      SESSION_SUMMARY_MAX_TOKENS: ${SESSION_SUMMARY_MAX_TOKENS:-600}
+      PROMPT_VERSION: ${PROMPT_VERSION:-v1}
+      MAX_AGENT_STEPS: ${MAX_AGENT_STEPS:-6}
+      MAX_TOKENS_PER_REQUEST: ${MAX_TOKENS_PER_REQUEST:-12000}
+      MAX_WALL_CLOCK_SECONDS: ${MAX_WALL_CLOCK_SECONDS:-30}
+      MAX_INPUT_CHARS: ${MAX_INPUT_CHARS:-4000}
+      MAX_REQUEST_BUDGET_USD: ${MAX_REQUEST_BUDGET_USD:-0.05}
+      TENANT_DAILY_BUDGET_USD: ${TENANT_DAILY_BUDGET_USD:-2.00}
+      DAILY_SPEND_CAP_USD: ${DAILY_SPEND_CAP_USD:-5.00}
+      PROJECT_SPEND_HARD_CAP_USD: ${PROJECT_SPEND_HARD_CAP_USD:-25.00}
+      TENANT_RPM_LIMIT: ${TENANT_RPM_LIMIT:-60}
+      TENANT_BURST_LIMIT: ${TENANT_BURST_LIMIT:-10}
+      TRACE_EXPORT_PATH: ${TRACE_EXPORT_PATH:-}
+      TENANT_API_KEYS: ${TENANT_API_KEYS:-{}}
+      INGEST_KB_ROOT: ${INGEST_KB_ROOT:-kb}
+      INGEST_ADMIN_API_KEY: ${INGEST_ADMIN_API_KEY:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      HF_HOME: /root/.cache/huggingface
+      TORCH_HOME: /root/.cache/torch
+    volumes:
+      - atlas_model_cache:/root/.cache
     ports:
       - "8000:8000"
     depends_on:
@@ -74,4 +103,5 @@ services:
 
 volumes:
   atlas_pgdata:
+  atlas_model_cache:
   ollama_data:

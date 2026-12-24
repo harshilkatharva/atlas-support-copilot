@@ -11,9 +11,17 @@ from typing import Any
 
 import httpx
 import pytest
+from pydantic import BaseModel
+
+from core.config import get_settings, reset_settings
 from gateway.budgets import BudgetStatus, BudgetTracker
 from gateway.circuit_breaker import CircuitBreaker
+from gateway.exceptions import AtlasError, BudgetExceededError, LLMValidationError
+from gateway.llm.manager import LLMProviderManager
+from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
 from gateway.llm.ollama_provider import OllamaLLMProvider
+from gateway.observability import ObservabilityEvent
+from gateway.resilience import RetryPolicy
 from gateway.traces import (
     InMemoryTraceStore,
     PostgresTraceStore,
@@ -21,14 +29,6 @@ from gateway.traces import (
     TraceStoreProtocol,
     export_traces_jsonl,
 )
-from pydantic import BaseModel
-
-from core.config import get_settings, reset_settings
-from gateway.exceptions import AtlasError, BudgetExceededError, LLMValidationError
-from gateway.llm.manager import LLMProviderManager
-from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
-from gateway.observability import ObservabilityEvent
-from gateway.resilience import RetryPolicy
 
 
 class _StructuredReply(BaseModel):
@@ -367,6 +367,145 @@ def test_budget_tracker_enforces_all_scopes_and_daily_rollover() -> None:
     with pytest.raises(BudgetExceededError) as cap_exc:
         tracker.check_and_record("initech", 0.02)
     assert cap_exc.value.scope == "project_cap"
+
+
+def test_budget_tracker_exact_cap_preflight_blocks_zero_estimate() -> None:
+    """Pre-flight check_request_budget(..., estimated_usd=0.0) blocks at exact cap equality."""
+    # 1. tenant_daily exact limit
+    t_tenant = BudgetTracker(
+        max_request_budget_usd=0.10,
+        tenant_daily_budget_usd=0.05,
+        daily_spend_cap_usd=0.20,
+        project_spend_hard_cap_usd=0.50,
+    )
+    t_tenant.check_and_record("acme", 0.05)
+    with pytest.raises(BudgetExceededError) as tenant_exc:
+        t_tenant.check_request_budget("acme", estimated_usd=0.0)
+    assert tenant_exc.value.scope == "tenant_daily"
+
+    # 2. global_daily exact limit
+    t_global = BudgetTracker(
+        max_request_budget_usd=0.10,
+        tenant_daily_budget_usd=0.20,
+        daily_spend_cap_usd=0.10,
+        project_spend_hard_cap_usd=0.50,
+    )
+    t_global.check_and_record("acme", 0.05)
+    t_global.check_and_record("globex", 0.05)
+    with pytest.raises(BudgetExceededError) as global_exc:
+        t_global.check_request_budget("initech", estimated_usd=0.0)
+    assert global_exc.value.scope == "global_daily"
+
+    # 3. project_cap exact limit (even after daily counters roll over)
+    today = [date(2026, 12, 19)]
+    t_project = BudgetTracker(
+        max_request_budget_usd=0.20,
+        tenant_daily_budget_usd=0.50,
+        daily_spend_cap_usd=0.50,
+        project_spend_hard_cap_usd=0.10,
+        date_fn=lambda: today[0],
+    )
+    t_project.check_and_record("acme", 0.10)
+    today[0] = date(2026, 12, 20)
+    with pytest.raises(BudgetExceededError) as cap_exc:
+        t_project.check_request_budget("globex", estimated_usd=0.0)
+    assert cap_exc.value.scope == "project_cap"
+
+
+def test_budget_tracker_record_on_exceed_behavior() -> None:
+    """check_and_record(..., record_on_exceed=True) records spend before raising; default leaves counters unchanged."""
+    tracker = BudgetTracker(
+        max_request_budget_usd=0.01,
+        tenant_daily_budget_usd=0.05,
+        daily_spend_cap_usd=0.10,
+        project_spend_hard_cap_usd=0.20,
+    )
+
+    with pytest.raises(BudgetExceededError):
+        tracker.check_and_record("acme", 0.02)
+
+    unchanged = tracker.get_status("acme")
+    assert unchanged.tenant_daily_usd == 0.0
+    assert unchanged.global_daily_usd == 0.0
+    assert unchanged.project_total_usd == 0.0
+
+    with pytest.raises(BudgetExceededError) as exc:
+        tracker.check_and_record("acme", 0.02, record_on_exceed=True)
+    assert exc.value.scope == "request"
+
+    recorded = tracker.get_status("acme")
+    assert recorded.tenant_daily_usd == pytest.approx(0.02)
+    assert recorded.global_daily_usd == pytest.approx(0.02)
+    assert recorded.project_total_usd == pytest.approx(0.02)
+
+
+class _InMemoryBudgetStore:
+    """In-memory double of BudgetStore supporting load_totals and record_spend."""
+
+    def __init__(self) -> None:
+        self._daily: dict[date, dict[str, float]] = {}
+        self._project_total: float = 0.0
+
+    async def load_totals(self, day: date | None = None) -> tuple[dict[str, float], float, float]:
+        target_day = day or date(2026, 12, 19)
+        tenant_map = dict(self._daily.get(target_day, {}))
+        return tenant_map, sum(tenant_map.values()), self._project_total
+
+    async def record_spend(
+        self, *args: Any, **kwargs: Any
+    ) -> tuple[dict[str, float], float, float]:
+        tenant_id = kwargs.get("tenant_id")
+        amount_usd = kwargs.get("amount_usd")
+        day = kwargs.get("day")
+        for arg in args:
+            if isinstance(arg, date) and day is None:
+                day = arg
+            elif isinstance(arg, str) and tenant_id is None:
+                tenant_id = arg
+            elif isinstance(arg, (int, float)) and amount_usd is None:
+                amount_usd = float(arg)
+        assert isinstance(tenant_id, str)
+        assert isinstance(amount_usd, (int, float))
+        target_day = day if isinstance(day, date) else date(2026, 12, 19)
+        day_map = self._daily.setdefault(target_day, {})
+        day_map[tenant_id] = day_map.get(tenant_id, 0.0) + float(amount_usd)
+        self._project_total += float(amount_usd)
+        return dict(day_map), sum(day_map.values()), self._project_total
+
+
+async def test_budget_tracker_store_hydration_and_async_persistence() -> None:
+    """check_and_record_async persists spend and sync_from_store restores daily and project totals."""
+    today = [date(2026, 12, 19)]
+    store: Any = _InMemoryBudgetStore()
+    tracker = BudgetTracker(
+        max_request_budget_usd=0.05,
+        tenant_daily_budget_usd=0.10,
+        daily_spend_cap_usd=0.20,
+        project_spend_hard_cap_usd=0.50,
+        date_fn=lambda: today[0],
+        store=store,
+    )
+
+    await tracker.check_and_record_async("acme", 0.03)
+    await tracker.check_and_record_async("globex", 0.02)
+
+    fresh = BudgetTracker(
+        max_request_budget_usd=0.05,
+        tenant_daily_budget_usd=0.10,
+        daily_spend_cap_usd=0.20,
+        project_spend_hard_cap_usd=0.50,
+        date_fn=lambda: today[0],
+        store=store,
+    )
+    await fresh.sync_from_store()
+
+    acme_status = fresh.get_status("acme")
+    assert acme_status.tenant_daily_usd == pytest.approx(0.03)
+    assert acme_status.global_daily_usd == pytest.approx(0.05)
+    assert acme_status.project_total_usd == pytest.approx(0.05)
+
+    globex_status = fresh.get_status("globex")
+    assert globex_status.tenant_daily_usd == pytest.approx(0.02)
 
 
 async def test_trace_store_tenant_isolation_and_jsonl_export(tmp_path: Path) -> None:

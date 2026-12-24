@@ -16,6 +16,7 @@ from app.schemas import ChatResponse, Citation
 from core.config import get_settings
 from gateway.llm import ChatMessage, LLMProviderManager
 from gateway.observability import ObservabilityEvent, get_logger, safe_log
+from guardrails import GuardrailService
 from memory.manager import SessionMemoryManager
 from memory.models import SessionState
 from prompts import PromptTemplateManager
@@ -175,17 +176,26 @@ class RAGChatService:
         *,
         prompt_manager: PromptTemplateManager | None = None,
         min_relevance_score: float | None = None,
+        guardrail_service: Any | None = None,
     ) -> None:
         settings = get_settings()
         self.retrieval_service = retrieval_service
         self.llm_service = llm_service
         self.memory_manager = memory_manager
         self.prompt_manager = prompt_manager or PromptTemplateManager()
+        self.guardrail_service = guardrail_service or GuardrailService()
         self.min_relevance_score = (
             min_relevance_score
             if min_relevance_score is not None
             else settings.rag_min_relevance_score
         )
+
+    def _redact_turn_text(self, query: str, answer_text: str) -> tuple[str, str, bool]:
+        if self.guardrail_service is None:
+            return query, answer_text, False
+        safe_query = self.guardrail_service.inspect_output(query).redacted_text if query else query
+        checked_ans = self.guardrail_service.inspect_output(answer_text)
+        return safe_query, checked_ans.redacted_text, bool(checked_ans.redacted)
 
     def _has_supporting_context(self, retrieval_resp: RetrievalResponse) -> bool:
         if not retrieval_resp.results:
@@ -337,6 +347,11 @@ class RAGChatService:
                 stream=False,
             )
             is_compacted = updated_state.compacted_count > prev_compactions
+            emb_cost = float(getattr(retrieval_resp, "embedding_cost_usd", 0.0) or 0.0)
+            emb_prompt_tok = int(getattr(retrieval_resp, "embedding_prompt_tokens", 0) or 0)
+            comp_prompt_tok = int(getattr(updated_state, "last_compaction_prompt_tokens", 0) or 0)
+            comp_comp_tok = int(getattr(updated_state, "last_compaction_completion_tokens", 0) or 0)
+            comp_cost = float(getattr(updated_state, "last_compaction_cost_usd", 0.0) or 0.0)
             return ChatResponse(
                 request_id=request_id,
                 tenant_id=tenant_id,
@@ -344,6 +359,10 @@ class RAGChatService:
                 answer=abstention_msg,
                 citations=[],
                 abstained=True,
+                tokens_used=emb_prompt_tok + comp_prompt_tok + comp_comp_tok,
+                prompt_tokens=emb_prompt_tok + comp_prompt_tok,
+                completion_tokens=comp_comp_tok,
+                cost_usd=round(emb_cost + comp_cost, 8),
                 session_summary=updated_state.summary,
                 compacted=is_compacted,
                 session_compacted=is_compacted,
@@ -369,7 +388,9 @@ class RAGChatService:
 
         structured = _parse_structured_output(getattr(llm_resp, "parsed", None), llm_resp.content)
         abstained = not structured.sufficient_context
-        cleaned_answer = structured.answer
+        safe_query, cleaned_answer, answer_redacted = self._redact_turn_text(
+            query, structured.answer
+        )
         user_pinned = bool(structured.pin_user_message)
         pin_reason = structured.pin_reason.strip() if user_pinned else ""
         citations = _build_grounded_citations(
@@ -382,7 +403,7 @@ class RAGChatService:
         updated_state = await self._persist_turn(
             tenant_id=tenant_id,
             session_id=session_id,
-            query=query,
+            query=safe_query,
             answer_text=cleaned_answer,
             user_pinned=user_pinned,
             pin_reason=pin_reason,
@@ -400,6 +421,20 @@ class RAGChatService:
         )
         is_compacted = updated_state.compacted_count > prev_compactions
         usage = getattr(llm_resp, "usage", None)
+        emb_cost = float(getattr(retrieval_resp, "embedding_cost_usd", 0.0) or 0.0)
+        emb_prompt_tok = int(getattr(retrieval_resp, "embedding_prompt_tokens", 0) or 0)
+        comp_prompt_tok = int(getattr(updated_state, "last_compaction_prompt_tokens", 0) or 0)
+        comp_comp_tok = int(getattr(updated_state, "last_compaction_completion_tokens", 0) or 0)
+        comp_cost = float(getattr(updated_state, "last_compaction_cost_usd", 0.0) or 0.0)
+        prompt_tok = int(getattr(usage, "prompt_tokens", 0) or 0) + emb_prompt_tok + comp_prompt_tok
+        comp_tok = int(getattr(usage, "completion_tokens", 0) or 0) + comp_comp_tok
+        total_tok = (
+            int(getattr(usage, "total_tokens", 0) or 0)
+            + emb_prompt_tok
+            + comp_prompt_tok
+            + comp_comp_tok
+        )
+        total_cost = round(float(getattr(usage, "cost_usd", 0.0) or 0.0) + emb_cost + comp_cost, 8)
         return ChatResponse(
             request_id=request_id,
             tenant_id=tenant_id,
@@ -407,13 +442,14 @@ class RAGChatService:
             answer=cleaned_answer,
             citations=citations,
             abstained=abstained,
-            tokens_used=int(getattr(usage, "total_tokens", 0) or 0),
-            prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
-            completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
-            cost_usd=float(getattr(usage, "cost_usd", 0.0) or 0.0),
+            tokens_used=total_tok,
+            prompt_tokens=prompt_tok,
+            completion_tokens=comp_tok,
+            cost_usd=total_cost,
             model=str(getattr(llm_resp, "model", "") or ""),
             provider=str(getattr(llm_resp, "provider", "") or ""),
             fallback_used=bool(getattr(llm_resp, "fallback_used", False)),
+            guardrail_triggered=answer_redacted,
             session_summary=updated_state.summary,
             compacted=is_compacted,
             session_compacted=is_compacted,
@@ -480,6 +516,15 @@ class RAGChatService:
                     stream=True,
                 )
                 is_compacted = updated_state.compacted_count > prev_compactions
+                emb_cost = float(getattr(retrieval_resp, "embedding_cost_usd", 0.0) or 0.0)
+                emb_prompt_tok = int(getattr(retrieval_resp, "embedding_prompt_tokens", 0) or 0)
+                comp_prompt_tok = int(
+                    getattr(updated_state, "last_compaction_prompt_tokens", 0) or 0
+                )
+                comp_comp_tok = int(
+                    getattr(updated_state, "last_compaction_completion_tokens", 0) or 0
+                )
+                comp_cost = float(getattr(updated_state, "last_compaction_cost_usd", 0.0) or 0.0)
                 done_payload = ChatResponse(
                     request_id=request_id,
                     tenant_id=tenant_id,
@@ -487,6 +532,10 @@ class RAGChatService:
                     answer=abstention_msg,
                     citations=[],
                     abstained=True,
+                    tokens_used=emb_prompt_tok + comp_prompt_tok + comp_comp_tok,
+                    prompt_tokens=emb_prompt_tok + comp_prompt_tok,
+                    completion_tokens=comp_comp_tok,
+                    cost_usd=round(emb_cost + comp_cost, 8),
                     session_summary=updated_state.summary,
                     compacted=is_compacted,
                     session_compacted=is_compacted,
@@ -548,6 +597,9 @@ class RAGChatService:
             full_raw = "".join(raw_parts)
             stripped_answer, streamed_cited_chunk_ids = _extract_stream_citations_trailer(full_raw)
             cleaned_answer, abstained = _detect_insufficient_prefix(stripped_answer)
+            safe_query, cleaned_answer, answer_redacted = self._redact_turn_text(
+                query, cleaned_answer
+            )
             citations = _build_grounded_citations(
                 cleaned_answer,
                 retrieval_resp.results,
@@ -558,7 +610,7 @@ class RAGChatService:
             updated_state = await self._persist_turn(
                 tenant_id=tenant_id,
                 session_id=session_id,
-                query=query,
+                query=safe_query,
                 answer_text=cleaned_answer,
             )
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
@@ -574,6 +626,26 @@ class RAGChatService:
             )
             is_compacted = updated_state.compacted_count > prev_compactions
             stream_usage = getattr(self.llm_service, "last_stream_usage", None)
+            emb_cost = float(getattr(retrieval_resp, "embedding_cost_usd", 0.0) or 0.0)
+            emb_prompt_tok = int(getattr(retrieval_resp, "embedding_prompt_tokens", 0) or 0)
+            comp_prompt_tok = int(getattr(updated_state, "last_compaction_prompt_tokens", 0) or 0)
+            comp_comp_tok = int(getattr(updated_state, "last_compaction_completion_tokens", 0) or 0)
+            comp_cost = float(getattr(updated_state, "last_compaction_cost_usd", 0.0) or 0.0)
+            prompt_tok = (
+                int(getattr(stream_usage, "prompt_tokens", 0) or 0)
+                + emb_prompt_tok
+                + comp_prompt_tok
+            )
+            comp_tok = int(getattr(stream_usage, "completion_tokens", 0) or 0) + comp_comp_tok
+            total_tok = (
+                int(getattr(stream_usage, "total_tokens", 0) or 0)
+                + emb_prompt_tok
+                + comp_prompt_tok
+                + comp_comp_tok
+            )
+            total_cost = round(
+                float(getattr(stream_usage, "cost_usd", 0.0) or 0.0) + emb_cost + comp_cost, 8
+            )
             done_payload = ChatResponse(
                 request_id=request_id,
                 tenant_id=tenant_id,
@@ -581,12 +653,22 @@ class RAGChatService:
                 answer=cleaned_answer,
                 citations=citations,
                 abstained=abstained,
-                tokens_used=int(getattr(stream_usage, "total_tokens", 0) or 0),
-                prompt_tokens=int(getattr(stream_usage, "prompt_tokens", 0) or 0),
-                completion_tokens=int(getattr(stream_usage, "completion_tokens", 0) or 0),
-                cost_usd=float(getattr(stream_usage, "cost_usd", 0.0) or 0.0),
-                model=str(getattr(self.llm_service, "model", "") or ""),
-                provider=str(getattr(self.llm_service, "default_provider", "") or ""),
+                tokens_used=total_tok,
+                prompt_tokens=prompt_tok,
+                completion_tokens=comp_tok,
+                cost_usd=total_cost,
+                model=str(
+                    getattr(self.llm_service, "last_stream_model", None)
+                    or getattr(self.llm_service, "model", "")
+                    or ""
+                ),
+                provider=str(
+                    getattr(self.llm_service, "last_stream_provider", None)
+                    or getattr(self.llm_service, "default_provider", "")
+                    or ""
+                ),
+                fallback_used=bool(getattr(self.llm_service, "last_stream_fallback_used", False)),
+                guardrail_triggered=answer_redacted,
                 session_summary=updated_state.summary,
                 compacted=is_compacted,
                 session_compacted=is_compacted,

@@ -23,6 +23,7 @@ class RefineOutcome(BaseModel):
     status: Literal["continue", "ask_user", "cap_exceeded", "awaiting_approval"]
     cap_reason: Literal["steps", "tokens", "wall_clock"] | None = None
     question: str = ""
+    skip_remaining_approvals: bool = False
 
 
 class ObservationRefiner:
@@ -87,8 +88,7 @@ class ObservationRefiner:
                 ],
                 response_schema=NextStepDecision,
             )
-            state.tokens_used += llm_resp.usage.total_tokens
-            state.cost_usd += llm_resp.usage.cost_usd
+            state.record_llm_response(llm_resp)
 
             if isinstance(llm_resp.parsed, NextStepDecision):
                 decision = llm_resp.parsed
@@ -113,7 +113,10 @@ class ObservationRefiner:
                 return self._cap_outcome(state, post_llm_cap, run_start)
 
             if decision.action == "done":
-                return RefineOutcome(status="continue")
+                return RefineOutcome(
+                    status="continue",
+                    skip_remaining_approvals=decision.skip_remaining_approvals,
+                )
 
             if decision.action == "ask_user":
                 question = (decision.question or decision.rationale).strip()
@@ -122,7 +125,10 @@ class ObservationRefiner:
             if decision.action == "retrieve_kb":
                 kb_query = (decision.kb_query or state.query).strip()
                 if kb_query.lower() in state.seen_kb_queries:
-                    return RefineOutcome(status="continue")
+                    return RefineOutcome(
+                        status="continue",
+                        skip_remaining_approvals=decision.skip_remaining_approvals,
+                    )
                 step_cap = self.budget_guard.check_cap(state, run_start, pending_steps=1)
                 if step_cap is not None:
                     return self._cap_outcome(state, step_cap, run_start)

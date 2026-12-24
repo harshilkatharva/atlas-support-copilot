@@ -54,6 +54,10 @@ class SessionState(BaseModel):
     total_tokens: int = 0
     compacted_count: int = 0
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    last_compaction_prompt_tokens: int = 0
+    last_compaction_completion_tokens: int = 0
+    last_compaction_tokens: int = 0
+    last_compaction_cost_usd: float = 0.0
 
     @model_validator(mode="before")
     @classmethod

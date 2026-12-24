@@ -94,6 +94,8 @@ class RetrievalResponse(BaseModel):
     reranked: bool = False
     degraded_to_sparse: bool = False
     latency_ms: float = 0.0
+    embedding_cost_usd: float = 0.0
+    embedding_prompt_tokens: int = 0
 
 
 __all__ = [

@@ -11,7 +11,11 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from core.config import get_settings
 
-from ..dependencies import default_db_health_check, ensure_initialized
+from ..dependencies import (
+    default_db_health_check,
+    default_mcp_health_check,
+    ensure_initialized,
+)
 from ..schemas import HealthResponse, ReadyResponse
 
 router = APIRouter()
@@ -36,7 +40,7 @@ async def readyz(
     request: Request,
     _: Annotated[None, Depends(ensure_initialized)],
 ) -> JSONResponse:
-    """Readiness probe verifying configuration and PostgreSQL connectivity."""
+    """Readiness probe verifying configuration, PostgreSQL + pgvector, and MCP reachability."""
     settings = get_settings()
     checks: dict[str, str] = {}
 
@@ -49,10 +53,25 @@ async def readyz(
         res = db_check()
         db_ok = bool(await res if inspect.isawaitable(res) else res)
         checks["postgres"] = "ok" if db_ok else "unhealthy"
+        checks["pgvector"] = "ok" if db_ok else "unhealthy"
     except Exception as err:
         checks["postgres"] = f"error: {err}"
+        checks["pgvector"] = "unhealthy"
 
-    all_ready = config_ok and db_ok
+    mcp_ok = True
+    if (settings.mock_api_url or "").strip():
+        mcp_check = getattr(request.app.state, "mcp_health_check", default_mcp_health_check)
+        mcp_ok = False
+        try:
+            mcp_res = mcp_check()
+            mcp_ok = bool(await mcp_res if inspect.isawaitable(mcp_res) else mcp_res)
+            checks["mcp"] = "ok" if mcp_ok else "unhealthy"
+        except Exception as err:
+            checks["mcp"] = f"error: {err}"
+    else:
+        checks["mcp"] = "skipped"
+
+    all_ready = config_ok and db_ok and mcp_ok
     payload = ReadyResponse(
         status="ready" if all_ready else "not_ready",
         postgres=db_ok,

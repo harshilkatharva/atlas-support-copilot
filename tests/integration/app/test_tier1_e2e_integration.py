@@ -16,7 +16,7 @@ import pytest
 
 from app.main import create_app
 from app.sse_client import parse_sse_lines
-from core.config import get_settings
+from core.config import get_settings, reset_settings
 
 pytestmark = pytest.mark.integration
 
@@ -60,12 +60,17 @@ def _require_live_config() -> tuple[str, str]:
 
 async def test_tier1_end_to_end_ingest_chat_citations_abstain_memory_and_sse(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Real FastAPI + Postgres + Gemini E2E across /healthz, /readyz, /ingest, /chat, /sessions, and SSE."""
     _, database_url = _require_live_config()
     run_tag = uuid.uuid4().hex[:8]
 
     kb_dir = tmp_path / "kb"
+    admin_ingest_key = f"it-admin-{run_tag}"
+    monkeypatch.setenv("INGEST_KB_ROOT", str(kb_dir))
+    monkeypatch.setenv("INGEST_ADMIN_API_KEY", admin_ingest_key)
+    reset_settings()
     acme_dir = kb_dir / "acme"
     globex_dir = kb_dir / "globex"
     acme_dir.mkdir(parents=True)
@@ -125,6 +130,7 @@ async def test_tier1_end_to_end_ingest_chat_citations_abstain_memory_and_sse(
 
             ingest_resp = await client.post(
                 "/ingest",
+                headers={"X-Tenant-ID": "all", "X-API-Key": admin_ingest_key},
                 json={"tenant_id": "all", "path": str(kb_dir), "force_reindex": True},
             )
             assert ingest_resp.status_code == 200
@@ -256,6 +262,9 @@ async def test_tier1_end_to_end_ingest_chat_citations_abstain_memory_and_sse(
                 c.get("chunk_id") and c.get("doc_id") == acme_doc_id for c in done_data["citations"]
             )
     finally:
+        monkeypatch.delenv("INGEST_KB_ROOT", raising=False)
+        monkeypatch.delenv("INGEST_ADMIN_API_KEY", raising=False)
+        reset_settings()
         conn_dsn = database_url.replace("postgresql+psycopg://", "postgresql://")
         async with await psycopg.AsyncConnection.connect(conn_dsn) as conn:
             await conn.execute(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 from .models import MemoryMessage, SessionState
@@ -36,6 +37,8 @@ class SessionStoreProtocol(Protocol):
         retained_messages: list[MemoryMessage],
         compaction_count: int,
         summary_tokens: int = 0,
+        *,
+        dropped_message_ids: Sequence[str] | None = None,
     ) -> SessionState:
         """Atomically persist updated summary, summary_tokens, and retained messages."""
         ...

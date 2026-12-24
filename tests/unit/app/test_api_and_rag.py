@@ -89,6 +89,7 @@ def _patch_runtime_dependencies(
     monkeypatch: pytest.MonkeyPatch,
     *,
     db_healthy: bool = True,
+    mcp_healthy: bool = True,
     retrieval_map: dict[str, list[RetrievalResult]] | None = None,
     llm_answer: str = "Acme active refund window is 14 calendar days and <= 100 compute hours [acme-refund-v2].",
     llm_parsed: Any = None,
@@ -107,6 +108,9 @@ def _patch_runtime_dependencies(
         if not db_healthy:
             raise ConnectionError("Simulated PostgreSQL outage")
         return _DummyAsyncConnection()
+
+    async def _fake_mcp_health() -> bool:
+        return mcp_healthy
 
     async def _fake_search(self: RetrievalService, query: RetrievalQuery) -> RetrievalResponse:
         del self
@@ -197,6 +201,8 @@ def _patch_runtime_dependencies(
         )
 
     monkeypatch.setattr("psycopg.AsyncConnection.connect", _fake_connect)
+    monkeypatch.setattr("app.routes.system.default_mcp_health_check", _fake_mcp_health)
+    monkeypatch.setattr("app.dependencies.default_mcp_health_check", _fake_mcp_health)
     monkeypatch.setattr(RetrievalService, "search", _fake_search)
     monkeypatch.setattr(LLMProviderManager, "complete", _fake_complete)
     monkeypatch.setattr(LLMProviderManager, "stream", _fake_stream)
@@ -312,6 +318,26 @@ def test_healthz_readyz_and_openapi_routes(monkeypatch: pytest.MonkeyPatch) -> N
         assert not_ready.status_code == 503
 
 
+def test_readyz_checks_pgvector_and_mcp_reachability(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GET /readyz reports pgvector and mcp checks and returns 503 when MCP is unreachable."""
+    _patch_runtime_dependencies(monkeypatch, db_healthy=True, mcp_healthy=True)
+    healthy_app = create_app()
+    with TestClient(healthy_app) as client:
+        ready = client.get("/readyz")
+        assert ready.status_code == 200
+        body = ready.json()
+        assert body["checks"]["pgvector"] == "ok"
+        assert body["checks"]["mcp"] == "ok"
+
+    _patch_runtime_dependencies(monkeypatch, db_healthy=True, mcp_healthy=False)
+    mcp_down_app = create_app()
+    with TestClient(mcp_down_app) as client:
+        not_ready = client.get("/readyz")
+        assert not_ready.status_code == 503
+        body = not_ready.json()
+        assert body["checks"]["mcp"] != "ok"
+
+
 def test_small_web_ui_endpoints_and_static_assets(monkeypatch: pytest.MonkeyPatch) -> None:
     """GET / and GET /ui serve lightweight HTML UI with tenants, SSE, citations, and session UI."""
     _patch_runtime_dependencies(monkeypatch)
@@ -350,6 +376,7 @@ def test_post_ingest_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     with TestClient(app) as client:
         resp = client.post(
             "/ingest",
+            headers={"X-Tenant-ID": "acme"},
             json={"tenant_id": "acme", "path": "kb", "force_reindex": False},
         )
         assert resp.status_code == 200

@@ -30,6 +30,8 @@ class IngestResult(BaseModel):
     documents_processed: int = 0
     chunks_created: int = 0
     skipped: int = 0
+    tokens_used: int = 0
+    cost_usd: float = 0.0
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 

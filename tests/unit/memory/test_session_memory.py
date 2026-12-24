@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime
@@ -685,3 +686,88 @@ async def test_postgres_session_store_sql_enforces_tenant_filter_and_fails_when_
     assert any(m.tenant_id == "acme" for m in leaked_ctx.messages)
     with pytest.raises(AssertionError):
         assert all(m.tenant_id == "globex" for m in leaked_ctx.messages)
+
+
+class _AsyncPaidSummarizerLLM(LLMProviderManager):
+    """Async paid LLM summarizer that yields during compaction to exercise concurrency safety."""
+
+    def __init__(self, *, sleep_seconds: float = 0.05) -> None:
+        super().__init__(provider=_DummyRecordingProvider())
+        self.sleep_seconds = sleep_seconds
+        self.calls = 0
+
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_schema: type[BaseModel] | None = None,
+    ) -> LLMResponse:
+        del messages, provider, model, temperature, max_tokens, response_schema
+        self.calls += 1
+        await asyncio.sleep(self.sleep_seconds)
+        return LLMResponse(
+            content=f"Async compacted summary #{self.calls}.",
+            model="gemini-3.5-flash-lite",
+            provider="google",
+            usage=LLMUsage(
+                prompt_tokens=60,
+                completion_tokens=20,
+                total_tokens=80,
+                cost_usd=0.0005,
+            ),
+            latency_ms=50.0,
+        )
+
+
+async def test_session_memory_concurrent_turns_during_compaction_preserve_messages_and_cost() -> (
+    None
+):
+    """Concurrent add_turn/add_messages calls during async compaction do not lose messages and track cost."""
+    llm = _AsyncPaidSummarizerLLM(sleep_seconds=0.05)
+    manager = SessionMemoryManager(
+        store=InMemorySessionStore(),
+        llm_service=llm,
+        max_messages=6,
+        max_tokens=5000,
+        compact_ratio=0.5,
+        summary_max_tokens=600,
+    )
+
+    for idx in range(1, 4):
+        await manager.add_turn(
+            "acme",
+            "concurrent-sess",
+            user_query=f"Seed user {idx}",
+            assistant_answer=f"Seed assistant {idx}",
+        )
+
+    res_a, res_b = await asyncio.gather(
+        manager.add_turn(
+            "acme",
+            "concurrent-sess",
+            user_query="Concurrent Q4",
+            assistant_answer="Concurrent A4",
+        ),
+        manager.add_turn(
+            "acme",
+            "concurrent-sess",
+            user_query="Concurrent Q5",
+            assistant_answer="Concurrent A5",
+        ),
+    )
+
+    compacted_states = [s for s in (res_a, res_b) if s.last_compaction_cost_usd > 0]
+    assert len(compacted_states) >= 1
+    assert compacted_states[0].last_compaction_cost_usd == pytest.approx(0.0005)
+    assert compacted_states[0].last_compaction_tokens == 80
+
+    final_state = await manager.get_context("acme", "concurrent-sess")
+    contents = [m.content for m in final_state.messages]
+    for expected in ("Concurrent Q4", "Concurrent A4", "Concurrent Q5", "Concurrent A5"):
+        assert expected in contents
+    assert final_state.compacted_count > 0
+    assert "Async compacted summary #" in final_state.summary

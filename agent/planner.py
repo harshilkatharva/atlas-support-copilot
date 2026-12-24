@@ -47,6 +47,7 @@ class AgentPlanner:
     ) -> None:
         self.llm_service = llm_service
         self.prompt_manager = prompt_manager or PromptTemplateManager()
+        self.last_llm_response: Any = None
 
     async def create_plan(
         self,
@@ -72,6 +73,7 @@ class AgentPlanner:
             messages,
             response_schema=ExecutionPlan,
         )
+        self.last_llm_response = response
 
         if isinstance(response.parsed, ExecutionPlan):
             plan = response.parsed

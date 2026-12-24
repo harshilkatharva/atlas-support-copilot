@@ -243,7 +243,7 @@ class PostgresApprovalStore:
         *,
         tenant_id: str,
         approval_id: str,
-        target_status: Literal["approved", "rejected"],
+        target_status: Literal["executing", "approved", "rejected"],
         reviewer_id: str,
         decision_comment: str,
     ) -> ApprovalRecord:
@@ -255,7 +255,9 @@ class PostgresApprovalStore:
                 reviewer_id = %s,
                 decision_comment = %s,
                 decided_at = %s
-            WHERE tenant_id = %s AND approval_id = %s AND status = 'pending'
+            WHERE tenant_id = %s
+              AND approval_id = %s
+              AND status IN ('pending', 'execution_failed')
             RETURNING approval_id, tenant_id, session_id, request_id, tool_name,
                       tool_args, idempotency_key, status, reviewer_id,
                       decision_comment, draft_id, agent_state, created_at, decided_at
@@ -300,11 +302,13 @@ class PostgresApprovalStore:
         tenant_id: str,
         approval_id: str,
         draft_id: str | None,
+        status: Literal["approved", "execution_failed", "pending"] = "approved",
     ) -> ApprovalRecord:
         clean_tenant = tenant_id.strip()
         sql = """
             UPDATE approval_requests
-            SET draft_id = %s
+            SET draft_id = %s,
+                status = %s
             WHERE tenant_id = %s AND approval_id = %s
             RETURNING approval_id, tenant_id, session_id, request_id, tool_name,
                       tool_args, idempotency_key, status, reviewer_id,
@@ -314,7 +318,7 @@ class PostgresApprovalStore:
             async with self._get_connection() as conn:
                 async with conn.cursor() as cur:
                     await self._set_tenant_context(cur, clean_tenant)
-                    await cur.execute(sql, (draft_id, clean_tenant, approval_id))
+                    await cur.execute(sql, (draft_id, status, clean_tenant, approval_id))
                     row = await cur.fetchone()
                 await self._commit_if_supported(conn)
             if row is None:
@@ -340,7 +344,9 @@ class PostgresApprovalStore:
                                    tool_args, idempotency_key, status, reviewer_id,
                                    decision_comment, draft_id, agent_state, created_at, decided_at
                             FROM approval_requests
-                            WHERE tenant_id = %s AND session_id = %s AND status = 'pending'
+                            WHERE tenant_id = %s
+                              AND session_id = %s
+                              AND status IN ('pending', 'execution_failed')
                             ORDER BY created_at DESC
                         """
                         await cur.execute(sql, (clean_tenant, session_id))
@@ -350,7 +356,8 @@ class PostgresApprovalStore:
                                    tool_args, idempotency_key, status, reviewer_id,
                                    decision_comment, draft_id, agent_state, created_at, decided_at
                             FROM approval_requests
-                            WHERE tenant_id = %s AND status = 'pending'
+                            WHERE tenant_id = %s
+                              AND status IN ('pending', 'execution_failed')
                             ORDER BY created_at DESC
                         """
                         await cur.execute(sql, (clean_tenant,))

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import re
 import time
@@ -14,7 +13,11 @@ from gateway.llm.models import ChatMessage
 from memory.models import SessionState
 from prompts.manager import PromptTemplateManager
 from rag.models import GroundedAnswerOutput
-from rag.service import build_grounded_citations, parse_structured_output
+from rag.service import (
+    build_grounded_citations,
+    build_turn_persistence_kwargs,
+    parse_structured_output,
+)
 from retrieval.models import RetrievalResult
 from retrieval.sanitizer import format_untrusted_source_block, sanitize_chunk_text
 
@@ -150,6 +153,7 @@ class AnswerSynthesizer:
         session_id: str,
         query: str,
         answer_text: str,
+        citations: list[Citation] | None = None,
         parsed: GroundedAnswerOutput | None = None,
         state: AgentState | None = None,
     ) -> tuple[str, bool]:
@@ -160,16 +164,14 @@ class AnswerSynthesizer:
         before_state: SessionState = await self.memory_manager.get_context(tenant_id, session_id)
         prev_compactions = before_state.compacted_count
 
-        params = inspect.signature(self.memory_manager.add_turn).parameters
-        kwargs: dict[str, Any] = {
-            "user_query": query,
-            "assistant_answer": answer_text,
-        }
-        if parsed is not None:
-            if "user_pinned" in params:
-                kwargs["user_pinned"] = parsed.pin_user_message
-            if "user_metadata" in params and parsed.pin_user_message and parsed.pin_reason:
-                kwargs["user_metadata"] = {"pin_reason": parsed.pin_reason}
+        kwargs = build_turn_persistence_kwargs(
+            self.memory_manager.add_turn,
+            query=query,
+            answer_text=answer_text,
+            citations=citations,
+            user_pinned=bool(parsed.pin_user_message) if parsed is not None else False,
+            pin_reason=parsed.pin_reason if parsed is not None else "",
+        )
 
         updated: SessionState = await self.memory_manager.add_turn(tenant_id, session_id, **kwargs)
         if state is not None:

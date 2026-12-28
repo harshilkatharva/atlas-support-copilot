@@ -27,6 +27,7 @@ from guardrails import GuardrailService
 from mcp_server.client import MCPToolClient
 from memory.models import SessionState
 from prompts.manager import PromptTemplateManager
+from rag.service import supports_kwarg
 
 _logger = get_logger("atlas.agent.runtime")
 _REFINABLE_INTENTS = frozenset({"tool_lookup", "refund_workflow"})
@@ -219,13 +220,16 @@ class AgentRuntime:
             abstained = not parsed_output.sufficient_context
             user_pinned = parsed_output.pin_user_message
             pin_reason = parsed_output.pin_reason
-            session_summary, compacted = await self.synthesizer.persist_turn(
-                tenant_id=state.tenant_id,
-                session_id=state.session_id,
-                query=safe_query,
-                answer_text=answer,
-                parsed=parsed_output,
-            )
+            persist_kwargs: dict[str, Any] = {
+                "tenant_id": state.tenant_id,
+                "session_id": state.session_id,
+                "query": safe_query,
+                "answer_text": answer,
+                "parsed": parsed_output,
+            }
+            if supports_kwarg(self.synthesizer.persist_turn, "citations"):
+                persist_kwargs["citations"] = citations
+            session_summary, compacted = await self.synthesizer.persist_turn(**persist_kwargs)
 
         return self._build_run_result(
             state,
@@ -477,7 +481,6 @@ class AgentRuntime:
             state.query, parsed_output.answer
         )
         parsed_output = parsed_output.model_copy(update={"answer": safe_answer})
-        persist_params = inspect.signature(self.synthesizer.persist_turn).parameters
         persist_kwargs: dict[str, Any] = {
             "tenant_id": state.tenant_id,
             "session_id": state.session_id,
@@ -485,7 +488,9 @@ class AgentRuntime:
             "answer_text": safe_answer,
             "parsed": parsed_output,
         }
-        if "state" in persist_params:
+        if supports_kwarg(self.synthesizer.persist_turn, "citations"):
+            persist_kwargs["citations"] = citations
+        if supports_kwarg(self.synthesizer.persist_turn, "state"):
             persist_kwargs["state"] = state
         session_summary, compacted = await self.synthesizer.persist_turn(**persist_kwargs)
         latency_ms = round((time.monotonic() - run_start) * 1000, 2)

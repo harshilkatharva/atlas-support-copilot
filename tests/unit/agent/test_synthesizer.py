@@ -4,15 +4,22 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+from agent import AgentRuntime, EvidenceReflector, ReflectionVerdict
 from agent import AnswerSynthesizer as ExportedAnswerSynthesizer
 from agent.models import AgentState, ExecutionPlan, PlanStep
 from agent.synthesizer import AnswerSynthesizer
+from app.schemas import Citation
 from gateway.llm.manager import LLMProviderManager
 from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
 from memory.in_memory_store import InMemorySessionStore
 from memory.manager import SessionMemoryManager
 from rag.models import GroundedAnswerOutput
-from tests.unit.agent.conftest import DummyLLMProvider, make_sample_chunk
+from tests.unit.agent.conftest import (
+    DummyLLMProvider,
+    make_mcp_client,
+    make_retrieval_service,
+    make_sample_chunk,
+)
 
 
 class _StubSynthesizerLLM(LLMProviderManager):
@@ -156,3 +163,201 @@ async def test_persist_turn_saves_pinned_user_goal_and_handles_none_memory() -> 
     assert (summary, compacted) == ("", False)
     ctx = await memory.get_context("acme", "pin-sess")
     assert [m.pinned for m in ctx.messages] == [True, False]
+
+
+async def test_persist_turn_saves_grounded_citations_and_skips_empty() -> None:
+    """persist_turn persists non-empty grounded citations on assistant metadata and leaves empty unset."""
+    llm = _StubSynthesizerLLM(GroundedAnswerOutput(answer="At most 100 compute hours."))
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    synth = AnswerSynthesizer(llm_service=llm, memory_manager=memory)
+
+    cites = [
+        Citation(
+            doc_id="acme-refund-v2",
+            chunk_id="acme-c2",
+            section="Compute Limit",
+            version="2.0",
+        )
+    ]
+    grounded_out = GroundedAnswerOutput(
+        answer="Eligible up to 100 compute hours.",
+        sufficient_context=True,
+        cited_chunk_ids=["acme-c2"],
+    )
+    await synth.persist_turn(
+        tenant_id="acme",
+        session_id="syn-cite-sess",
+        query="What is the compute limit?",
+        answer_text=grounded_out.answer,
+        parsed=grounded_out,
+        citations=cites,
+    )
+
+    ctx = await memory.get_context("acme", "syn-cite-sess")
+    assert len(ctx.messages) == 2
+    user_msg, asst_msg = ctx.messages
+    assert user_msg.role == "user" and not user_msg.metadata.get("citations")
+    assert asst_msg.role == "assistant"
+    persisted = asst_msg.metadata.get("citations")
+    assert isinstance(persisted, list) and len(persisted) == 1
+    assert persisted[0]["doc_id"] == "acme-refund-v2"
+    assert persisted[0]["chunk_id"] == "acme-c2"
+    assert persisted[0]["section"] == "Compute Limit"
+    assert persisted[0]["version"] == "2.0"
+
+    # Empty citations / abstained turn keep metadata['citations'] unset or empty.
+    abstain_out = GroundedAnswerOutput(
+        answer="Not covered in KB.",
+        sufficient_context=False,
+        cited_chunk_ids=[],
+    )
+    await synth.persist_turn(
+        tenant_id="acme",
+        session_id="syn-cite-empty",
+        query="Mars SLA?",
+        answer_text=abstain_out.answer,
+        parsed=abstain_out,
+        citations=[],
+    )
+    empty_ctx = await memory.get_context("acme", "syn-cite-empty")
+    assert not empty_ctx.messages[1].metadata.get("citations")
+
+    await synth.persist_turn(
+        tenant_id="acme",
+        session_id="syn-cite-none",
+        query="Mars SLA?",
+        answer_text="Not covered in KB.",
+    )
+    none_ctx = await memory.get_context("acme", "syn-cite-none")
+    assert not none_ctx.messages[1].metadata.get("citations")
+
+
+class _RuntimeCiteScriptedLLM(LLMProviderManager):
+    """Scripted LLM supporting ExecutionPlan, GroundedAnswerOutput, and ReflectionVerdict."""
+
+    def __init__(
+        self,
+        *,
+        plan: ExecutionPlan,
+        draft: GroundedAnswerOutput,
+        verdicts: list[ReflectionVerdict] | None = None,
+    ) -> None:
+        super().__init__(provider=DummyLLMProvider())
+        self._plan = plan
+        self._draft = draft
+        self._verdicts = list(verdicts or [])
+
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_schema: type[BaseModel] | None = None,
+    ) -> LLMResponse:
+        del messages, provider, model, temperature, max_tokens
+        if response_schema is ExecutionPlan:
+            parsed: BaseModel = self._plan
+        elif response_schema is ReflectionVerdict:
+            parsed = self._verdicts.pop(0) if self._verdicts else ReflectionVerdict(passed=True)
+        else:
+            parsed = self._draft
+        return LLMResponse(
+            content=parsed.model_dump_json(),
+            model="gemini-3.5-flash-lite",
+            provider="google",
+            usage=LLMUsage(prompt_tokens=60, completion_tokens=20, total_tokens=80),
+            latency_ms=2.0,
+            parsed=parsed,
+        )
+
+
+async def test_agent_runtime_persists_resolved_citations_and_reflection_updates() -> None:
+    """End-to-end AgentRuntime persists final resolved citations (post-reflection) into session metadata."""
+    chunks = [
+        make_sample_chunk(chunk_id="acme-c1", doc_id="acme-doc-1", content="14 calendar days."),
+        make_sample_chunk(
+            chunk_id="acme-c2",
+            doc_id="acme-doc-2",
+            section="Compute Limit",
+            content="<= 100 compute hours.",
+        ),
+    ]
+    ret, _ = make_retrieval_service(chunks)
+    mcp_client, _ = make_mcp_client()
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+
+    plan = ExecutionPlan(
+        intent="kb_only",
+        steps=[
+            PlanStep(step_id=1, action="retrieve_kb", kb_query="refund policy"),
+            PlanStep(step_id=2, action="synthesize"),
+        ],
+    )
+    reflect_llm = _RuntimeCiteScriptedLLM(
+        plan=plan,
+        draft=GroundedAnswerOutput(
+            answer="Draft: 14 days.",
+            sufficient_context=True,
+            cited_chunk_ids=["acme-c1"],
+        ),
+        verdicts=[
+            ReflectionVerdict(
+                passed=False,
+                issues=["Include compute limit citation"],
+                revised_answer="Verified: 14 calendar days and <= 100 compute hours.",
+                cited_chunk_ids=["acme-c2"],
+            ),
+            ReflectionVerdict(passed=True),
+        ],
+    )
+    res = await AgentRuntime(
+        retrieval_service=ret,
+        mcp_client=mcp_client,
+        llm_service=reflect_llm,
+        memory_manager=memory,
+        reflector=EvidenceReflector(llm_service=reflect_llm, max_revisions=2),
+    ).run(
+        request_id="req-rt-cite",
+        tenant_id="acme",
+        session_id="rt-cite-sess",
+        query="What are Acme refund eligibility limits?",
+    )
+    assert res.status == "completed"
+    assert [c.chunk_id for c in res.citations] == ["acme-c2"]
+
+    ctx = await memory.get_context("acme", "rt-cite-sess")
+    assert len(ctx.messages) == 2
+    assert not ctx.messages[0].metadata.get("citations")
+    persisted = ctx.messages[1].metadata.get("citations")
+    assert isinstance(persisted, list) and len(persisted) == 1
+    assert persisted[0]["doc_id"] == "acme-doc-2"
+    assert persisted[0]["chunk_id"] == "acme-c2"
+    assert persisted[0]["section"] == "Compute Limit"
+
+    # Abstained AgentRuntime turn keeps metadata['citations'] unset/empty.
+    abstain_llm = _RuntimeCiteScriptedLLM(
+        plan=plan,
+        draft=GroundedAnswerOutput(
+            answer="Insufficient context in KB.",
+            sufficient_context=False,
+            cited_chunk_ids=[],
+        ),
+    )
+    abs_res = await AgentRuntime(
+        retrieval_service=ret,
+        mcp_client=mcp_client,
+        llm_service=abstain_llm,
+        memory_manager=memory,
+    ).run(
+        request_id="req-rt-abs",
+        tenant_id="acme",
+        session_id="rt-abstain-sess",
+        query="Martian datacenter terms?",
+    )
+    assert abs_res.status == "abstained"
+    assert abs_res.citations == []
+    abs_ctx = await memory.get_context("acme", "rt-abstain-sess")
+    assert not abs_ctx.messages[1].metadata.get("citations")

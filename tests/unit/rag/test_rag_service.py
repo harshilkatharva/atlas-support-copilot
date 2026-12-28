@@ -863,3 +863,160 @@ async def test_rag_service_redacts_query_secrets_and_pii_on_insufficient_context
     stream_asst = next(m for m in stream_state.messages if m.role == "assistant")
     assert "[REDACTED_SECRET]" in stream_user.content and "[REDACTED_PII]" in stream_user.content
     assert "[REDACTED_SECRET]" in stream_asst.content and "[REDACTED_PII]" in stream_asst.content
+
+
+async def test_rag_service_persists_grounded_citations_in_assistant_metadata() -> None:
+    """Both answer() and stream_answer() persist grounded citations in assistant MemoryMessage.metadata['citations']."""
+    retrieved = [
+        RetrievalResult(
+            chunk_id=f"acme-c-{idx}",
+            doc_id=f"acme-doc-{idx}",
+            tenant_id="acme",
+            section=f"Section {idx}",
+            version="2.0",
+            effective_date="2026-06-01",
+            status="active",
+            content=f"Acme grounded rule {idx}.",
+            score=0.95 - (idx * 0.05),
+        )
+        for idx in range(1, 4)
+    ]
+    parsed_output = GroundedAnswerOutput(
+        answer="Acme refunds apply within 14 calendar days.",
+        sufficient_context=True,
+        cited_chunk_ids=["acme-c-2", "unknown-chunk"],
+    )
+    llm = _StubLLMService(
+        LLMResponse(
+            content=parsed_output.model_dump_json(),
+            model="gemini-3.5-flash-lite",
+            provider="google",
+            usage=LLMUsage(prompt_tokens=90, completion_tokens=25, total_tokens=115),
+            latency_ms=4.0,
+            parsed=parsed_output,
+        ),
+        stream_tokens=[
+            "Acme refunds apply ",
+            "within 14 calendar days.",
+            '\n<citations_json>{"cited_chunk_ids": ["acme-c-3", "acme-c-1", "bogus"]}</citations_json>',
+        ],
+    )
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    retrieval = _make_retrieval_service({"acme": retrieved})
+    rag = RAGChatService(retrieval_service=retrieval, llm_service=llm, memory_manager=memory)
+
+    ans_resp = await rag.answer(
+        tenant_id="acme",
+        session_id="persist-cites-ans",
+        query="What is Acme's refund window?",
+    )
+    assert ans_resp.abstained is False
+    assert [c.chunk_id for c in ans_resp.citations] == ["acme-c-2"]
+
+    ans_state = await memory.get_context("acme", "persist-cites-ans")
+    assert len(ans_state.messages) == 2
+    ans_user = next(m for m in ans_state.messages if m.role == "user")
+    ans_asst = next(m for m in ans_state.messages if m.role == "assistant")
+    assert not ans_user.metadata.get("citations")
+    ans_persisted = ans_asst.metadata.get("citations")
+    assert isinstance(ans_persisted, list) and len(ans_persisted) == 1
+    assert ans_persisted[0]["doc_id"] == "acme-doc-2"
+    assert ans_persisted[0]["chunk_id"] == "acme-c-2"
+    assert ans_persisted[0]["section"] == "Section 2"
+    assert ans_persisted[0]["version"] == "2.0"
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    async for item in rag.stream_answer(
+        tenant_id="acme",
+        session_id="persist-cites-stream",
+        query="What is Acme's refund window?",
+    ):
+        if isinstance(item, tuple):
+            events.append((str(item[0]), dict(item[1])))
+        elif isinstance(item, dict):
+            events.append((str(item.get("event", "")), dict(item.get("data", {}))))
+        else:
+            events.append((str(getattr(item, "event", "")), dict(getattr(item, "data", {}))))
+
+    done_events = [data for name, data in events if name == "done"]
+    assert len(done_events) == 1
+    assert done_events[0]["abstained"] is False
+    assert [c["chunk_id"] for c in done_events[0]["citations"]] == ["acme-c-3", "acme-c-1"]
+
+    stream_state = await memory.get_context("acme", "persist-cites-stream")
+    assert len(stream_state.messages) == 2
+    stream_user = next(m for m in stream_state.messages if m.role == "user")
+    stream_asst = next(m for m in stream_state.messages if m.role == "assistant")
+    assert not stream_user.metadata.get("citations")
+    stream_persisted = stream_asst.metadata.get("citations")
+    assert isinstance(stream_persisted, list) and len(stream_persisted) == 2
+    assert [(c["doc_id"], c["chunk_id"]) for c in stream_persisted] == [
+        ("acme-doc-3", "acme-c-3"),
+        ("acme-doc-1", "acme-c-1"),
+    ]
+
+
+async def test_rag_service_abstained_and_empty_turns_keep_metadata_citations_empty() -> None:
+    """Abstained and empty-retrieval turns in answer() and stream_answer() leave metadata.get('citations') unset/empty."""
+    insufficient_parsed = GroundedAnswerOutput(
+        answer="The knowledge base lacks Martian datacenter SLAs.",
+        sufficient_context=False,
+        cited_chunk_ids=[],
+    )
+    llm = _StubLLMService(
+        LLMResponse(
+            content=insufficient_parsed.model_dump_json(),
+            model="gemini-3.5-flash-lite",
+            provider="google",
+            usage=LLMUsage(prompt_tokens=60, completion_tokens=20, total_tokens=80),
+            latency_ms=4.0,
+            parsed=insufficient_parsed,
+        ),
+        stream_tokens=[
+            "INSUFFICIENT_CONTEXT: ",
+            "The knowledge base lacks Martian datacenter SLAs.",
+        ],
+    )
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    retrieval = _make_retrieval_service({"acme": [_sample_acme_result()], "globex": []})
+    rag = RAGChatService(retrieval_service=retrieval, llm_service=llm, memory_manager=memory)
+
+    # 1. Empty retrieval in answer() and stream_answer()
+    empty_ans = await rag.answer(tenant_id="globex", session_id="abs-empty-ans", query="Policy?")
+    assert empty_ans.abstained is True
+    assert empty_ans.citations == []
+    empty_ans_state = await memory.get_context("globex", "abs-empty-ans")
+    empty_ans_asst = next(m for m in empty_ans_state.messages if m.role == "assistant")
+    assert not empty_ans_asst.metadata.get("citations")
+
+    async for _ in rag.stream_answer(
+        tenant_id="globex",
+        session_id="abs-empty-stream",
+        query="Policy?",
+    ):
+        pass
+    empty_stream_state = await memory.get_context("globex", "abs-empty-stream")
+    empty_stream_asst = next(m for m in empty_stream_state.messages if m.role == "assistant")
+    assert not empty_stream_asst.metadata.get("citations")
+
+    # 2. Non-empty retrieval abstention in answer() and stream_answer()
+    insuff_ans = await rag.answer(
+        tenant_id="acme",
+        session_id="abs-insuff-ans",
+        query="Martian datacenter SLA?",
+    )
+    assert insuff_ans.abstained is True
+    assert insuff_ans.citations == []
+    insuff_ans_state = await memory.get_context("acme", "abs-insuff-ans")
+    insuff_ans_asst = next(m for m in insuff_ans_state.messages if m.role == "assistant")
+    assert not insuff_ans_asst.metadata.get("citations")
+
+    async for _ in rag.stream_answer(
+        tenant_id="acme",
+        session_id="abs-insuff-stream",
+        query="Martian datacenter SLA?",
+    ):
+        pass
+    insuff_stream_state = await memory.get_context("acme", "abs-insuff-stream")
+    insuff_stream_asst = next(m for m in insuff_stream_state.messages if m.role == "assistant")
+    assert not insuff_stream_asst.metadata.get("citations")

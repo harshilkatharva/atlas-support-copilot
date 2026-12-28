@@ -134,6 +134,39 @@ def build_grounded_citations(
     return citations
 
 
+def supports_kwarg(callable_obj: Any, name: str) -> bool:
+    """Return True if `callable_obj` accepts keyword argument `name` explicitly or via `**kwargs`."""
+    params = inspect.signature(callable_obj).parameters
+    return name in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def build_turn_persistence_kwargs(
+    add_turn_fn: Any,
+    *,
+    query: str,
+    answer_text: str,
+    citations: list[Citation] | None = None,
+    user_pinned: bool = False,
+    pin_reason: str = "",
+) -> dict[str, Any]:
+    """Build compatibility-checked keyword arguments for `SessionMemoryManager.add_turn`."""
+    kwargs: dict[str, Any] = {
+        "user_query": query,
+        "assistant_answer": answer_text,
+    }
+    if supports_kwarg(add_turn_fn, "user_pinned"):
+        kwargs["user_pinned"] = user_pinned
+    if supports_kwarg(add_turn_fn, "user_metadata") and user_pinned and pin_reason:
+        kwargs["user_metadata"] = {"pin_reason": pin_reason}
+    if supports_kwarg(add_turn_fn, "assistant_metadata") and citations:
+        kwargs["assistant_metadata"] = {
+            "citations": [c.model_dump(mode="json") for c in citations]
+        }
+    return kwargs
+
+
 _build_grounded_citations = build_grounded_citations
 
 
@@ -237,18 +270,18 @@ class RAGChatService:
         session_id: str,
         query: str,
         answer_text: str,
+        citations: list[Citation] | None = None,
         user_pinned: bool = False,
         pin_reason: str = "",
     ) -> SessionState:
-        params = inspect.signature(self.memory_manager.add_turn).parameters
-        kwargs: dict[str, Any] = {
-            "user_query": query,
-            "assistant_answer": answer_text,
-        }
-        if "user_pinned" in params:
-            kwargs["user_pinned"] = user_pinned
-        if "user_metadata" in params and user_pinned and pin_reason:
-            kwargs["user_metadata"] = {"pin_reason": pin_reason}
+        kwargs = build_turn_persistence_kwargs(
+            self.memory_manager.add_turn,
+            query=query,
+            answer_text=answer_text,
+            citations=citations,
+            user_pinned=user_pinned,
+            pin_reason=pin_reason,
+        )
         return await self.memory_manager.add_turn(tenant_id, session_id, **kwargs)
 
     @staticmethod
@@ -434,6 +467,7 @@ class RAGChatService:
             session_id=session_id,
             query=safe_query,
             answer_text=cleaned_answer,
+            citations=citations,
             user_pinned=user_pinned,
             pin_reason=pin_reason,
         )
@@ -628,6 +662,7 @@ class RAGChatService:
                 session_id=session_id,
                 query=safe_query,
                 answer_text=cleaned_answer,
+                citations=citations,
             )
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
             self._log_chat_success(

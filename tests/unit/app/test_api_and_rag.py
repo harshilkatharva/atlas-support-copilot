@@ -13,7 +13,12 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
+from agent import AgentRuntime
+from agent.approvals import ApprovalService, InMemoryApprovalStore
+from agent.models import ExecutionPlan, PlanStep
+from app.dependencies import RuntimeOverrides
 from app.main import create_app
 from app.schemas import (
     ChatRequest,
@@ -37,6 +42,12 @@ from rag.models import GroundedAnswerOutput
 from rag.service import RAGChatService
 from retrieval.models import RetrievalQuery, RetrievalResponse, RetrievalResult
 from retrieval.service import RetrievalService
+from tests.unit.agent.conftest import (
+    DummyLLMProvider,
+    make_mcp_client,
+    make_retrieval_service,
+    make_sample_chunk,
+)
 
 
 class _DummyAsyncCursor:
@@ -659,3 +670,269 @@ async def test_chat_sse_streaming_and_sse_client_parser(monkeypatch: pytest.Monk
     assert cli_help.returncode == 0
     for flag in ("--url", "--tenant", "--session", "--query"):
         assert flag in cli_help.stdout
+
+
+async def test_session_history_persists_grounded_citations_for_rag_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After grounded POST /chat (mode='rag' JSON), GET /sessions/{id} returns metadata['citations']."""
+    chunk_1 = _acme_refund_chunk()
+    chunk_2 = RetrievalResult(
+        chunk_id="acme-v2-chunk-2",
+        doc_id="acme-refund-v2",
+        tenant_id="acme",
+        section="Compute Cap",
+        version="2.0",
+        effective_date="2026-06-01",
+        status="active",
+        content="Compute usage must be <= 100 compute hours.",
+        score=0.91,
+    )
+    _patch_runtime_dependencies(
+        monkeypatch,
+        retrieval_map={"acme": [chunk_1, chunk_2], "globex": []},
+        llm_parsed=GroundedAnswerOutput(
+            answer="Compute usage must be at most 100 compute hours.",
+            sufficient_context=True,
+            cited_chunk_ids=["acme-v2-chunk-2"],
+        ),
+    )
+    app = create_app()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        json_chat = await client.post(
+            "/chat",
+            headers={"X-Tenant-ID": "acme"},
+            json={
+                "query": "What is the compute cap?",
+                "session_id": "persist-rag-json",
+                "mode": "rag",
+            },
+        )
+        assert json_chat.status_code == 200
+        chat_body = json_chat.json()
+        assert chat_body["abstained"] is False
+        assert [c["chunk_id"] for c in chat_body["citations"]] == ["acme-v2-chunk-2"]
+
+        json_hist = await client.get("/sessions/persist-rag-json", headers={"X-Tenant-ID": "acme"})
+        assert json_hist.status_code == 200
+        msgs = json_hist.json()["messages"]
+        assert len(msgs) == 2
+        assert msgs[0]["role"] == "user" and not msgs[0]["metadata"].get("citations")
+        assert msgs[1]["role"] == "assistant"
+        cites = msgs[1]["metadata"]["citations"]
+        assert isinstance(cites, list) and len(cites) == 1
+        assert cites[0]["doc_id"] == "acme-refund-v2"
+        assert cites[0]["chunk_id"] == "acme-v2-chunk-2"
+        assert cites[0]["section"] == "Compute Cap"
+        assert cites[0]["version"] == "2.0"
+
+        # Cross-tenant session isolation remains strict.
+        foreign_hist = await client.get(
+            "/sessions/persist-rag-json", headers={"X-Tenant-ID": "globex"}
+        )
+        assert foreign_hist.status_code == 200
+        assert foreign_hist.json()["messages"] == []
+
+        # Abstained empty-context turn leaves assistant metadata['citations'] unset/empty.
+        abstain_chat = await client.post(
+            "/chat",
+            headers={"X-Tenant-ID": "globex"},
+            json={
+                "query": "What is Globex policy?",
+                "session_id": "abstain-rag-hist",
+                "mode": "rag",
+            },
+        )
+        assert abstain_chat.status_code == 200
+        assert abstain_chat.json()["abstained"] is True
+        abstain_hist = await client.get(
+            "/sessions/abstain-rag-hist", headers={"X-Tenant-ID": "globex"}
+        )
+        assert abstain_hist.status_code == 200
+        abs_msgs = abstain_hist.json()["messages"]
+        assert len(abs_msgs) == 2
+        assert not abs_msgs[1]["metadata"].get("citations")
+
+
+async def test_session_history_persists_grounded_citations_for_rag_sse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After grounded POST /chat (mode='rag' SSE), GET /sessions/{id} returns metadata['citations']."""
+    chunk_1 = _acme_refund_chunk()
+    chunk_2 = RetrievalResult(
+        chunk_id="acme-v2-chunk-2",
+        doc_id="acme-refund-v2",
+        tenant_id="acme",
+        section="Compute Cap",
+        version="2.0",
+        effective_date="2026-06-01",
+        status="active",
+        content="Compute usage must be <= 100 compute hours.",
+        score=0.91,
+    )
+    _patch_runtime_dependencies(
+        monkeypatch,
+        retrieval_map={"acme": [chunk_1, chunk_2], "globex": []},
+        llm_stream_tokens=[
+            "Compute usage must be ",
+            "<= 100 compute hours.",
+            '\n<citations_json>{"cited_chunk_ids": ["acme-v2-chunk-2"]}</citations_json>',
+        ],
+    )
+    app = create_app()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        async with client.stream(
+            "POST",
+            "/chat",
+            headers={"X-Tenant-ID": "acme"},
+            json={
+                "query": "What is the compute cap?",
+                "session_id": "persist-rag-sse",
+                "mode": "rag",
+                "stream": True,
+            },
+        ) as sse_resp:
+            assert sse_resp.status_code == 200
+            _ = [line async for line in sse_resp.aiter_lines()]
+
+        sse_hist = await client.get("/sessions/persist-rag-sse", headers={"X-Tenant-ID": "acme"})
+        assert sse_hist.status_code == 200
+        sse_msgs = sse_hist.json()["messages"]
+        assert len(sse_msgs) == 2
+        assert sse_msgs[0]["role"] == "user" and not sse_msgs[0]["metadata"].get("citations")
+        assert sse_msgs[1]["role"] == "assistant"
+        sse_cites = sse_msgs[1]["metadata"]["citations"]
+        assert isinstance(sse_cites, list) and len(sse_cites) == 1
+        assert sse_cites[0]["doc_id"] == "acme-refund-v2"
+        assert sse_cites[0]["chunk_id"] == "acme-v2-chunk-2"
+        assert sse_cites[0]["section"] == "Compute Cap"
+        assert sse_cites[0]["version"] == "2.0"
+
+
+class _AgentSessionCiteLLM(LLMProviderManager):
+    """Scripted LLM returning a kb_only plan and grounded cited_chunk_ids."""
+
+    def __init__(self) -> None:
+        super().__init__(provider=DummyLLMProvider())
+
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        response_schema: type[BaseModel] | None = None,
+        **_: Any,
+    ) -> LLMResponse:
+        del messages
+        if response_schema is ExecutionPlan:
+            parsed: BaseModel = ExecutionPlan(
+                intent="kb_only",
+                steps=[
+                    PlanStep(step_id=1, action="retrieve_kb", kb_query="compute cap"),
+                    PlanStep(step_id=2, action="synthesize"),
+                ],
+            )
+        else:
+            parsed = GroundedAnswerOutput(
+                answer="Acme allows up to 100 compute hours.",
+                sufficient_context=True,
+                cited_chunk_ids=["acme-v2-chunk-2"],
+            )
+        return LLMResponse(
+            content=parsed.model_dump_json(),
+            model="gemini-3.5-flash-lite",
+            provider="google",
+            usage=LLMUsage(prompt_tokens=60, completion_tokens=20, total_tokens=80),
+            latency_ms=2.0,
+            parsed=parsed,
+        )
+
+
+async def test_agent_chat_persists_citations_in_session_history_and_web_ui_renders_history() -> (
+    None
+):
+    """Grounded mode='agent' /chat persists metadata['citations'] on GET /sessions/{id} and app.js reads it."""
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    retrieval, _ = make_retrieval_service(
+        [
+            make_sample_chunk(chunk_id="acme-v2-chunk-1", doc_id="acme-refund-v2"),
+            make_sample_chunk(
+                chunk_id="acme-v2-chunk-2",
+                doc_id="acme-refund-v2",
+                section="Compute Cap",
+                content="Compute usage must be <= 100 compute hours.",
+            ),
+        ]
+    )
+    llm = _AgentSessionCiteLLM()
+    mcp_client, _ = make_mcp_client()
+    approval_store = InMemoryApprovalStore()
+    approval_service = ApprovalService(
+        store=approval_store, mcp_client=mcp_client, memory_manager=memory
+    )
+    runtime = AgentRuntime(
+        retrieval_service=retrieval,
+        mcp_client=mcp_client,
+        llm_service=llm,
+        memory_manager=memory,
+    )
+    app = create_app(
+        overrides=RuntimeOverrides(
+            memory_manager=memory,
+            retrieval_service=retrieval,
+            llm_service=llm,
+            mcp_client=mcp_client,
+            approval_store=approval_store,
+            approval_service=approval_service,
+            agent_runtime=runtime,
+        )
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        chat = await client.post(
+            "/chat",
+            headers={"X-Tenant-ID": "acme"},
+            json={
+                "query": "What is the compute limit?",
+                "session_id": "persist-agent-sess",
+                "mode": "agent",
+            },
+        )
+        assert chat.status_code == 200
+        chat_body = chat.json()
+        assert chat_body["abstained"] is False
+        assert [c["chunk_id"] for c in chat_body["citations"]] == ["acme-v2-chunk-2"]
+
+        history = await client.get("/sessions/persist-agent-sess", headers={"X-Tenant-ID": "acme"})
+        assert history.status_code == 200
+        msgs = history.json()["messages"]
+        assert len(msgs) == 2
+        assert msgs[0]["role"] == "user" and not msgs[0]["metadata"].get("citations")
+        assert msgs[1]["role"] == "assistant"
+        cites = msgs[1]["metadata"]["citations"]
+        assert isinstance(cites, list) and len(cites) == 1
+        assert cites[0]["doc_id"] == "acme-refund-v2"
+        assert cites[0]["chunk_id"] == "acme-v2-chunk-2"
+        assert cites[0]["section"] == "Compute Cap"
+        assert cites[0]["version"] == "2.0"
+
+        js_resp = await client.get("/static/app.js")
+        assert js_resp.status_code == 200
+        app_js = js_resp.text
+        assert "/sessions/" in app_js
+        assert "citations" in app_js
+        assert "metadata" in app_js
+        assert (
+            re.search(r"(?:metadata[\s\S]{0,200}citations|citations[\s\S]{0,120}metadata)", app_js)
+            is not None
+        )

@@ -108,7 +108,8 @@ async function loadHistory() {
   updateSummary(data.summary || "", data.compacted_count ?? data.compaction_count ?? 0);
   for (const msg of data.messages || []) {
     if (msg.role === "user" || msg.role === "assistant") {
-      appendMessage(msg.role, msg.content);
+      const msgCitations = Array.isArray(msg.metadata?.citations) ? msg.metadata.citations : [];
+      appendMessage(msg.role, msg.content, msgCitations);
     }
   }
   await loadPendingApprovals(tenantId, sessionId);

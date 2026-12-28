@@ -235,7 +235,7 @@ async def _stream_agent_events(
             request_id=request_id,
         )
         response = _apply_output_guardrail(request, raw_response)
-        await _record_budget_and_trace(request, response, mode="agent")
+        await _record_budget_and_trace(request, response, mode="agent", check_budget=False)
     except Exception as exc:
         yield format_sse_event("error", {"detail": str(exc)})
         return

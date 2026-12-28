@@ -2,8 +2,8 @@
 
 > **Governance Rule:** Follow Tier order (`Tier 1 -> Tier 2 -> Tier 3`), integrating **only selected Bonus features** into the tier/milestone they affect. Progress is tracked by flexible step-by-step **Milestones (`M1`–`M8`)** at our own pace (1 or multiple milestones per session). Tests are written blindly from specs and real-world scenarios (`tests/`), and implementation code is fixed to pass them. Every code change must pass `ruff check .`, `ruff format --check .`, `mypy .`, and `pytest`. Flow diagrams in `docs/design.md` are recorded only after real code execution.
 
-- **Current Phase:** `M1`–`M7` Verified; `M8` In Progress (`P1` & `P7` Verified, `P8` Cloud Plan Pending in `docs/design.md` Section 6)
-- **Active Milestone:** `M8` (`P8` Cloud Plan Finalization)
+- **Current Phase:** `M1`–`M8` Verified (All Tiers `C1`–`C7`, `A1`–`A7`, `P1`–`P8` Complete)
+- **Active Milestone:** `M8` Verified (`P8` Cloud Plan Finalized in `docs/design.md` Section 6)
 - **Budget Tracker:** `$0.312058 / $25.00 USD` (Live `eval/REPORT.md` evaluation run, plus minor live integration smoke checks; strictly below `< $25.00 USD` cap)
 - **Tenants (Starter Bundle):** `acme`, `globex`, `initech`, `soylent`
 
@@ -20,7 +20,7 @@
 | `M5` | Tier 2A — MCP Server, Bounded Agent Loop (`planner`/`guards`/`executor`/`refiner`/`synthesizer`/`runtime` with parallel read batches, auto-hydration, refinement & partial step-cap synthesis), Planning & Arg Validation (`A1`, `A2`, `A3`, `A7`) | `mcp_server/`, `agent/`, `prompts/`, `tests/` | `[x]` | `.venv/bin/ruff check .` (0 errors, 138 files formatted), `.venv/bin/mypy .` (0 issues in 122 source files), `.venv/bin/pytest tests/unit/agent/ -v` (`30 passed`), full unit run `.venv/bin/pytest -q --durations=10` (`189 passed, 8 skipped` in `92.95s`); connected live workflow integration test added at `tests/integration/agent/test_agent_workflow_integration.py` |
 | `M6` | Tier 2B — Human Approval Pause/Resume, Reflection & Tool Resilience (`A4`, `A5`, `A6`) | `agent/`, `agent/approvals/`, `app/`, `gateway/`, `mcp_server/`, `prompts/`, `tests/` | `[x]` | `agent/approvals/` (`ApprovalService`, `PostgresApprovalStore` atomic `WHERE status='pending' RETURNING *` + RLS, `InMemoryApprovalStore`), `EvidenceReflector` (`agent/reflector.py`, `MAX_REFLECTION_REVISIONS=2`), `RetryPolicy` + `ToolTimeoutError` (`A6`), `mode="agent"` + `/approvals/{id}/decision` API & Web UI verified (`ruff` clean, `mypy .` 134 files clean, full `pytest` green); Tier 2 flows verified in `docs/flows.md` |
 | `M7` | Tier 3A — LLM Gateway (incl. Selected Bonuses: Second Provider Adapter & Per-Tenant Budgets), Guardrails, Prompt Injection & Observability (`P2`, `P3`, `P4`, `P5`, `P6`) | `gateway/`, `guardrails/`, `app/`, `tests/` | `[x]` | Implemented `guardrails/` (`InputGuardrail`, `OutputGuardrail`, `GuardrailService`), `OllamaLLMProvider` (`gateway/llm/ollama_provider.py`), `CircuitBreaker` (`gateway/circuit_breaker.py`), `BudgetTracker` (`gateway/budgets.py`), `TenantRateLimiter` (`app/rate_limit.py`), and `PostgresTraceStore`/`InMemoryTraceStore` (`gateway/traces.py` + `GET /traces` & `GET /budgets`); verified via `ruff`, `mypy`, and unit/API tests (`docs/flows.md` Section 7 & `SECURITY.md` updated) |
-| `M8` | Tier 3B — Evaluation Harness, Docker Clean-Clone, CI, Cloud Plan & Final Verification (`P1`, `P7`, `P8`) | `eval/`, `Dockerfile`, `docker-compose.yml`, `.github/`, `docs/` | `[/]` | `eval/` live run (`46` cases x `3` trials, `22`-sample calibration `kappa=1.000`, V1 `87.7%` -> V2 `97.1%`, delta `+0.094`, `$0.312058 USD` in `eval/REPORT.md`), `.github/workflows/ci.yml` (`ruff`, `mypy`, `pytest`, offline `eval` `--dry-run` smoke), `Dockerfile` + `docker-compose.yml` (`ollama` fallback profile), and `docs/flows.md` Section 8 verified; `P8` Cloud Plan (`docs/design.md` Section 6) pending finalization |
+| `M8` | Tier 3B — Evaluation Harness, Docker Clean-Clone, CI, Cloud Plan & Final Verification (`P1`, `P7`, `P8`) | `eval/`, `Dockerfile`, `docker-compose.yml`, `.github/`, `docs/` | `[x]` | `eval/` live run (`46` cases x `3` trials, `22`-sample calibration `kappa=1.000`, V1 `87.7%` -> V2 `97.1%`, delta `+0.094`, `$0.312058 USD` in `eval/REPORT.md`), `.github/workflows/ci.yml` (`ruff`, `mypy`, `pytest`, offline `eval` `--dry-run` smoke), `Dockerfile` + `docker-compose.yml` (`atlas_app` RLS + `ollama` fallback profile + `REFERENCE_UTC_DATE`), `docs/flows.md` Section 8, and `P8` Cloud Plan (`docs/design.md` Section 6) verified |
 
 ---
 
@@ -63,7 +63,7 @@
 | `P5` | Reliability: timeouts, jittered retries, circuit breaker + local lightweight fallback model (`Ollama`), per-tenant rate limit | `gateway/`, `app/` | `[x]` | Verified via `tests/unit/gateway/test_ollama_circuit_breaker_and_budgets.py` & `tests/unit/app/test_rate_limit_guardrails_and_traces_api.py` (`OllamaLLMProvider`, `CircuitBreaker`, `TenantRateLimiter` HTTP `429` + `Retry-After`) |
 | `P6` | Cost control: caching/batching, per-request & daily budgets, 100k req/month cost estimate | `gateway/`, `docs/design.md` | `[x]` | Verified via `BudgetTracker` (`max_request_budget_usd`, `tenant_daily_budget_usd`, `daily_spend_cap_usd`, `project_spend_hard_cap_usd`), `GET /budgets`, `PricingCalculator`, and cost model in [docs/design.md](docs/design.md) |
 | `P7` | Deployment: Dockerfile, `docker-compose.yml` clean-clone stack, health checks, green CI (tests + evals on PR) | `Dockerfile`, `docker-compose.yml`, `.github/` | `[x]` | Verified `Dockerfile`, `docker-compose.yml` (`postgres`, `mock_api`, `app`, `ollama` fallback profile, `docker compose config -q`), and `.github/workflows/ci.yml` (`ruff`, `mypy`, `pytest`, offline `eval` smoke) |
-| `P8` | One-page cloud deployment plan in `docs/design.md` | `docs/design.md` | `[/]` | Section 6 of [docs/design.md](docs/design.md) currently holds the deferred placeholder pending final Cloud Deployment Plan authoring |
+| `P8` | One-page cloud deployment plan in `docs/design.md` | `docs/design.md` | `[x]` | Verified one-page GCP reference deployment plan (`Cloud Run`, `Cloud SQL` PostgreSQL 16 + `pgvector`, private VPC, Workload Identity IAM, `Secret Manager`, monitoring, and monthly run-rate breakdown) in [docs/design.md](docs/design.md#6-cloud-deployment-plan-p8--google-cloud-reference-topology) |
 
 ---
 
@@ -85,7 +85,7 @@
 | Item | Location | Status | Notes |
 |---|---|---|---|
 | Starter Bundle (`kb/`, `tickets.json`, `orders.json`, `mock_api/`, `questions.csv`) | `kb/`, `mock_api/`, `questions.csv` | `[x]` | 60 docs (40 MD / 20 PDF), `tickets.json`, `orders.json`, `questions.csv` (`46` tagged cases including `pii_and_refusal`), `mock_api/` |
-| Architecture, Detailed Design & Flows | [docs/design.md](docs/design.md), [docs/flows.md](docs/flows.md) | `[/]` | Detailed 3-layer design (`docs/design.md` Sections 1–5) and full reality-verified Mermaid flows (`M3`–`M8`) updated in `docs/flows.md`; `docs/design.md` Section 6 (`P8` Cloud Plan) pending finalization |
+| Architecture, Detailed Design & Flows | [docs/design.md](docs/design.md), [docs/flows.md](docs/flows.md) | `[x]` | Detailed 3-layer design (`docs/design.md` Sections 1–5), `P8` GCP Cloud Plan (`docs/design.md` Section 6), and reality-verified Mermaid flows (`M3`–`M8`) in `docs/flows.md` |
 | ADRs (`001`–`008`) | [docs/adr/](docs/adr/) | `[x]` | Confirmed (`001`–`008`) |
 | Business Rules | [docs/BUSINESS_RULES.md](docs/BUSINESS_RULES.md) | `[x]` | Confirmed |
 | Security Threat Model | [SECURITY.md](SECURITY.md) | `[x]` | Verified threat model controls against unit/API test suites (`guardrails/`, `retrieval/`, `gateway/`, `agent/`, `app/`) |
@@ -95,7 +95,7 @@
 ---
 
 ## Open Decisions & Active Risks
-- **Remaining Deliverable (`P8`):** Finalize Section 6 (`Cloud Deployment Plan`) in [docs/design.md](docs/design.md) before closing `M8`.
+- **Post-Hardening Evaluation Refresh:** Run `make eval` against a running Docker Compose (`postgres` + `mock_api`) stack with Gemini API credentials when ready to overwrite the `2026-12-23` snapshot in `eval/REPORT.md` with post-fix metrics.
 - **Active Risks:**
   1. Docling PDF layout/table parsing fidelity and dependency/runtime footprint (must preserve multi-column tables/headers accurately while keeping container build size and parse latency bounded).
   2. Model API budget (`< $25`) during repeated `make eval` runs (`>= 40` cases × 3 trials × 2 versions); mitigated via `gemini-3.5-flash-lite` default + embedding batching/caching.

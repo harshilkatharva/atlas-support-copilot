@@ -9,7 +9,7 @@ Atlas requires that **no component talks to model providers except `gateway/`**,
 
 ## Decision
 1. **Single Model Choke Point (`gateway/`):**
-   - All chat, planning, reflection, and judge calls route through `gateway/client.py` (`ModelGateway`).
+   - All chat, planning, reflection, and judge calls route through `gateway/llm/manager.py` (`LLMProviderManager`), and all embeddings route through `gateway/embedding/manager.py` (`EmbeddingProviderManager` / `EmbeddingService`).
    - **Primary Provider:** Google Gemini via the official `google-genai` SDK. Default models configured in `.env.example`:
      - `CHAT_MODEL=gemini-3.5-flash-lite`
      - `JUDGE_MODEL=gemini-3.1-flash-lite`
@@ -60,3 +60,9 @@ Atlas requires that **no component talks to model providers except `gateway/`**,
 - **Budgets, Per-Tenant Rate Limiting & Request Traces (`gateway/budgets.py`, `app/rate_limit.py`, `gateway/traces.py`):**
   - `BudgetTracker` enforces per-request (`MAX_REQUEST_BUDGET_USD`), per-tenant daily (`TENANT_DAILY_BUDGET_USD`), global daily (`DAILY_SPEND_CAP_USD`), and hard cumulative project limits (`PROJECT_SPEND_HARD_CAP_USD < $25`). Both budget exhaustion (`BudgetExceededError`) and per-tenant rate limits (`RateLimitExceededError`, `TENANT_RPM_LIMIT`, `TENANT_BURST_LIMIT`) return **`HTTP 429 Too Many Requests`** (with `Retry-After` on rate-limit rejections).
   - `PostgresTraceStore` / `InMemoryTraceStore` (`gateway/traces.py`) record correlated `RequestTraceRecord` rows (`request_traces` table with RLS + optional JSONL export via `TRACE_EXPORT_PATH`).
+
+## Update / Amendment (Security Hardening, Postgres Budget Ledger & Least-Privilege Role)
+- **Amendment Date:** 2026-12-27
+- **PostgreSQL Least-Privilege Enforcement (`atlas_app` + `FORCE ROW LEVEL SECURITY`):** Runtime HTTP/CLI workloads execute under non-superuser `atlas_app` (`NOSUPERUSER NOBYPASSRLS`) with `FORCE ROW LEVEL SECURITY` enabled on tenant-scoped tables, while privileged DDL/schema initialization and role privilege grants (`core/db.py`) run strictly via `DATABASE_ADMIN_URL` (`app/dependencies.py` and `ingest/cli.py`).
+- **Pre-Persistence Redaction & Single Budget Accounting:** Both answered and no-context abstention RAG/agent turns apply `OutputGuardrail` redaction prior to `SessionMemoryManager` persistence, SSE RAG responses buffer `160` trailing characters to redact tokens split across deltas, and streaming agent responses count post-run `BudgetTracker` spend once (`check_budget=False` in `_record_budget_and_trace` after `_run_agent_turn` recording).
+- **Persistent Budget Ledger (`PostgresBudgetStore`):** `BudgetTracker` persists daily per-tenant and cumulative project spend (`budget_daily_spend`, `budget_project_spend`) in PostgreSQL alongside in-memory synchronization on `GET /budgets`.

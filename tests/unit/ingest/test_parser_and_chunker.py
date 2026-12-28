@@ -6,14 +6,16 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 import pytest
 import tiktoken
 
-from core.config import Settings, get_settings
+from core.config import Settings, get_settings, reset_settings
 from gateway.embedding import EmbeddingService
 from gateway.exceptions import AtlasError, IngestionError
+from ingest import cli as ingest_cli
 from ingest.chunker import chunk_document
 from ingest.models import IngestResult, ParsedDocument
 from ingest.parser import discover_kb_files, parse_document
@@ -643,3 +645,258 @@ def test_ingest_cli_exposes_path_and_tenant_arguments() -> None:
     assert proc.returncode == 0
     assert "--path" in proc.stdout
     assert "--tenant" in proc.stdout
+
+
+class _SQLRecordingTransaction:
+    async def __aenter__(self) -> _SQLRecordingTransaction:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+
+
+class _SQLRecordingCursor:
+    def __init__(
+        self,
+        dsn: str,
+        executed: list[tuple[str, str]],
+        *,
+        row_factory: Any = None,
+    ) -> None:
+        self._dsn = dsn
+        self._executed = executed
+        self._row_factory = row_factory
+        self._last_rows: list[Any] = []
+
+    async def __aenter__(self) -> _SQLRecordingCursor:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+
+    async def execute(self, sql: str, params: Any = None) -> None:
+        del params
+        normalized = " ".join(sql.split())
+        self._executed.append((self._dsn, normalized))
+        upper = normalized.upper()
+        if "SELECT" in upper and "PG_ROLES" in upper:
+            if "EXISTS" in upper:
+                row: Any = {"exists": True} if self._row_factory is not None else (True,)
+            else:
+                row = {"?column?": 1} if self._row_factory is not None else (1,)
+            self._last_rows = [row]
+            return
+        self._last_rows = []
+
+    async def executemany(self, sql: str, params_seq: Any = None) -> None:
+        items = list(params_seq) if params_seq is not None else [None]
+        if not items:
+            items = [None]
+        for params in items:
+            await self.execute(sql, params)
+
+    async def fetchone(self) -> Any:
+        return self._last_rows[0] if self._last_rows else None
+
+    async def fetchall(self) -> list[Any]:
+        return list(self._last_rows)
+
+
+class _SQLRecordingConnection:
+    def __init__(self, dsn: str, executed: list[tuple[str, str]]) -> None:
+        self._dsn = dsn
+        self._executed = executed
+        self.row_factory: Any = None
+
+    async def __aenter__(self) -> _SQLRecordingConnection:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+
+    def cursor(self, *, row_factory: Any = None) -> _SQLRecordingCursor:
+        effective_factory = row_factory if row_factory is not None else self.row_factory
+        return _SQLRecordingCursor(self._dsn, self._executed, row_factory=effective_factory)
+
+    def transaction(self) -> _SQLRecordingTransaction:
+        return _SQLRecordingTransaction()
+
+    async def execute(self, sql: str, params: Any = None) -> _SQLRecordingCursor:
+        cur = self.cursor()
+        await cur.execute(sql, params)
+        return cur
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+def _seed_single_kb_doc(tmp_path: Path) -> Path:
+    kb_dir = tmp_path / "kb"
+    acme_dir = kb_dir / "acme"
+    acme_dir.mkdir(parents=True)
+    (acme_dir / "01_refund_policy.md").write_text(
+        "---\n"
+        "tenant: acme\n"
+        "doc_id: acme-cli-test-doc\n"
+        "title: Acme CLI Privilege Test Policy\n"
+        "doc_type: refund_policy\n"
+        "version: '2.0'\n"
+        "effective_date: '2026-06-01'\n"
+        "status: active\n"
+        "---\n\n"
+        "# Eligibility\n"
+        "Refunds are eligible within 14 calendar days.\n",
+        encoding="utf-8",
+    )
+    return kb_dir
+
+
+def _install_cli_db_and_embed_doubles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    connect_dsns: list[str] = []
+    executed_sql: list[tuple[str, str]] = []
+
+    async def _fake_connect(conninfo: str, *args: Any, **kwargs: Any) -> _SQLRecordingConnection:
+        del args, kwargs
+        connect_dsns.append(conninfo)
+        return _SQLRecordingConnection(conninfo, executed_sql)
+
+    async def _noop_register_vector(conn: Any) -> None:
+        del conn
+
+    async def _fake_embed_documents(
+        self: EmbeddingService,
+        texts: list[str],
+        *,
+        provider: str | None = None,
+        batch_size: int | None = None,
+        normalize: bool = True,
+    ) -> list[list[float]]:
+        del provider, batch_size, normalize
+        return [_unit_vector(idx, self.dimensions) for idx, _ in enumerate(texts)]
+
+    monkeypatch.setattr("psycopg.AsyncConnection.connect", _fake_connect)
+    monkeypatch.setattr("pgvector.psycopg.register_vector_async", _noop_register_vector)
+    monkeypatch.setattr(EmbeddingService, "embed_documents", _fake_embed_documents)
+    return connect_dsns, executed_sql
+
+
+def test_ingest_cli_runs_ddl_and_grants_on_admin_url_and_upserts_on_runtime_url(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """ingest.cli runs schema init & runtime-role GRANTs via DATABASE_ADMIN_URL and reads/upserts via DATABASE_URL."""
+    kb_dir = _seed_single_kb_doc(tmp_path)
+    connect_dsns, executed_sql = _install_cli_db_and_embed_doubles(monkeypatch)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-for-cli")
+    monkeypatch.setenv(
+        "DATABASE_ADMIN_URL", "postgresql+psycopg://atlas:adminpw@postgres:5432/atlas"
+    )
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://atlas_app:apppw@postgres:5432/atlas")
+    reset_settings()
+
+    try:
+        exit_code = ingest_cli.main(["--path", str(kb_dir), "--tenant", "acme"])
+        assert exit_code == 0
+
+        admin_dsns = [d for d in connect_dsns if "atlas:adminpw@" in d]
+        runtime_dsns = [d for d in connect_dsns if "atlas_app:apppw@" in d]
+        assert admin_dsns
+        assert runtime_dsns
+        assert set(connect_dsns) == set(admin_dsns) | set(runtime_dsns)
+
+        admin_sql = [sql for dsn, sql in executed_sql if "atlas:adminpw@" in dsn]
+        runtime_sql = [sql for dsn, sql in executed_sql if "atlas_app:apppw@" in dsn]
+
+        # Privileged schema DDL and runtime-role privilege grants execute via DATABASE_ADMIN_URL.
+        assert any(
+            "CREATE TABLE" in sql.upper() and "KB_DOCUMENTS" in sql.upper() for sql in admin_sql
+        )
+        assert any(
+            "CREATE TABLE" in sql.upper() and "KB_CHUNKS" in sql.upper() for sql in admin_sql
+        )
+        assert any("GRANT " in sql.upper() and "atlas_app" in sql for sql in admin_sql)
+
+        # Document reads and upserts execute via DATABASE_URL (atlas_app), never via DATABASE_ADMIN_URL.
+        assert any("SELECT" in sql.upper() and "KB_DOCUMENTS" in sql.upper() for sql in runtime_sql)
+        assert any("INSERT" in sql.upper() and "KB_DOCUMENTS" in sql.upper() for sql in runtime_sql)
+        assert any("INSERT" in sql.upper() and "KB_CHUNKS" in sql.upper() for sql in runtime_sql)
+
+        assert not any(
+            "INSERT" in sql.upper()
+            and ("KB_DOCUMENTS" in sql.upper() or "KB_CHUNKS" in sql.upper())
+            for sql in admin_sql
+        )
+        assert not any(
+            "SELECT" in sql.upper() and "KB_DOCUMENTS" in sql.upper() for sql in admin_sql
+        )
+
+        # Runtime role (atlas_app) must never run DDL or GRANTs.
+        for sql in runtime_sql:
+            upper = sql.upper()
+            assert "CREATE TABLE" not in upper
+            assert "CREATE EXTENSION" not in upper
+            assert "CREATE POLICY" not in upper
+            assert "ROW LEVEL SECURITY" not in upper
+            assert "GRANT " not in upper
+    finally:
+        reset_settings()
+
+
+@pytest.mark.parametrize("unset_mode", ["delete", "blank"])
+def test_ingest_cli_initializes_schema_on_database_url_when_admin_url_unset(
+    unset_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When DATABASE_ADMIN_URL is unset or blank, ingest.cli runs schema init and upserts cleanly on DATABASE_URL."""
+    kb_dir = _seed_single_kb_doc(tmp_path)
+    connect_dsns, executed_sql = _install_cli_db_and_embed_doubles(monkeypatch)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-for-cli")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://atlas:ownpw@postgres:5432/atlas")
+    if unset_mode == "delete":
+        monkeypatch.delenv("DATABASE_ADMIN_URL", raising=False)
+    else:
+        monkeypatch.setenv("DATABASE_ADMIN_URL", "")
+    reset_settings()
+
+    try:
+        exit_code = ingest_cli.main(["--path", str(kb_dir), "--tenant", "acme"])
+        assert exit_code == 0
+
+        assert connect_dsns
+        assert all("atlas:ownpw@" in dsn for dsn in connect_dsns)
+
+        all_sql = [sql for _, sql in executed_sql]
+        assert any(
+            "CREATE TABLE" in sql.upper() and "KB_DOCUMENTS" in sql.upper() for sql in all_sql
+        )
+        assert any("CREATE TABLE" in sql.upper() and "KB_CHUNKS" in sql.upper() for sql in all_sql)
+        assert any("INSERT" in sql.upper() and "KB_DOCUMENTS" in sql.upper() for sql in all_sql)
+        assert any("INSERT" in sql.upper() and "KB_CHUNKS" in sql.upper() for sql in all_sql)
+    finally:
+        reset_settings()

@@ -20,6 +20,7 @@ from agent.approvals import (
     PostgresApprovalStore,
 )
 from core.config import get_settings
+from core.db import extract_role_from_dsn, grant_runtime_role_privileges
 from gateway.budgets import BudgetTracker, PostgresBudgetStore
 from gateway.circuit_breaker import CircuitBreaker
 from gateway.embedding import EmbeddingService
@@ -126,37 +127,6 @@ async def _init_store_schema(store: _SchemaInitializable | None, label: str) -> 
         return False
 
 
-def _extract_role_from_dsn(dsn: str) -> str | None:
-    try:
-        from urllib.parse import urlparse
-
-        parsed = urlparse(dsn)
-        return parsed.username
-    except Exception:
-        return None
-
-
-async def _grant_runtime_role_privileges(admin_dsn: str, runtime_role: str | None) -> None:
-    """Ensure non-superuser runtime role has DML grants across existing public tables."""
-    if not runtime_role or runtime_role == "atlas":
-        return
-    import re
-
-    import psycopg
-
-    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", runtime_role):
-        return
-    sql = (
-        f"GRANT USAGE ON SCHEMA public TO {runtime_role}; "
-        f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {runtime_role}; "
-        f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {runtime_role};"
-    )
-    async with await psycopg.AsyncConnection.connect(admin_dsn, connect_timeout=3) as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(sql)
-        await conn.commit()
-
-
 async def _attach_connection_pool(fastapi_app: FastAPI) -> None:
     """Create and open a shared `AsyncConnectionPool` once PostgreSQL is reachable."""
     if getattr(fastapi_app.state, "db_pool", None) is not None:
@@ -213,7 +183,7 @@ async def _run_schema_initializations(fastapi_app: FastAPI) -> None:
     runtime_dsn = settings.psycopg_dsn()
     if not still_pending and admin_dsn != runtime_dsn:
         try:
-            await _grant_runtime_role_privileges(admin_dsn, _extract_role_from_dsn(runtime_dsn))
+            await grant_runtime_role_privileges(admin_dsn, extract_role_from_dsn(runtime_dsn))
         except Exception as err:
             safe_log(
                 _logger,

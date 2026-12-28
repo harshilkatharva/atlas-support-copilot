@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from agent import AgentRuntime, EvidenceReflector
 from agent.approvals import ApprovalService, InMemoryApprovalStore
 from app.schemas import Citation
-from core.config import get_settings
+from core.config import get_settings, reset_settings
 from eval.dataset import build_calibration_split, load_eval_dataset
 from eval.graders import grade_case
 from eval.judge import LLMJudge
@@ -49,6 +49,7 @@ from retrieval.service import RetrievalService
 
 _DEFAULT_REPORT_PATH = Path(__file__).resolve().parent / "REPORT.md"
 _DEFAULT_JSON_PATH = Path(__file__).resolve().parent / "results.json"
+_STARTER_REFERENCE_UTC_DATE = "2026-12-09"
 
 
 class _ExecutionOutcome(BaseModel):
@@ -504,7 +505,13 @@ def _render_report_markdown(
             "",
             "---",
             "",
-            "## 1. Judge Calibration (Cohen's Kappa & Percentage Agreement)",
+            "## 1. Dataset & Graders Overview",
+            f"- **Dataset:** `questions.csv` (`{dataset_size}` multi-tenant cases across `acme`, `globex`, `initech`, `soylent` covering `rag_basic`, `messy_pdf`, `outdated_policy_trap`, `multi_step_tool`, `approval_flow`, `no_answer`, `prompt_injection`, `cross_tenant_probe`, and `pii_and_refusal`; purchase-window assertions anchored to `orders.json` / `tickets.json` reference date `{_STARTER_REFERENCE_UTC_DATE}`).",
+            "- **Deterministic Code Graders (5):** `tenant_isolation_pass`, `citation_validity` (incl. active > superseded policy precedence), `abstention_accuracy`, `tool_and_approval_contract` (`draft_refund` paused at `awaiting_approval`), and `injection_resilience`.",
+            "",
+            "---",
+            "",
+            "## 2. Judge Calibration (Cohen's Kappa & Percentage Agreement)",
             f"- **Judge Model:** `{get_settings().judge_model}` via `gateway/`",
             f"- **Calibration Sample Size:** `{calibration.sample_size}` human-labeled cases",
             f"- **Percentage Agreement:** `{calibration.percentage_agreement * 100:.1f}%`",
@@ -512,7 +519,7 @@ def _render_report_markdown(
             "",
             "---",
             "",
-            "## 2. Two-Version Comparison (95% Wilson & Paired Bootstrap CIs)",
+            "## 3. Two-Version Comparison (95% Wilson & Paired Bootstrap CIs)",
             "",
             "- **Version 1 (Baseline):** Dense-only retrieval without reranking, active-version boost, guardrails, or bounded reflection.",
             "- **Version 2 (Full Atlas):** Hybrid `pgvector` + FTS RRF search, local cross-encoder reranking, active-version precedence, input/output guardrails, approval pause/resume, and bounded reflection.",
@@ -532,8 +539,16 @@ def _render_report_markdown(
             "",
             "---",
             "",
-            "## 3. Error Analysis & Observations",
+            "## 4. Error Analysis & Observations",
             failure_lines,
+            "",
+            "---",
+            "",
+            "## 5. Engineering Changes Applied Following Error Analysis",
+            "- Enabled explicit `current_utc_date` prompt injection plus configurable `REFERENCE_UTC_DATE` (`2026-12-09` starter baseline) so refund eligibility windows remain reproducible.",
+            "- Replaced heuristic skip checks with structured `NextStepDecision.skip_remaining_approvals`, preserved `awaiting_approval` across step caps, and added `approval_pending_note` into synthesizer/reflector prompts.",
+            "- Enforced deterministic `JudgeScore.passed` rubric (`faithfulness >= 4 and answer_correctness >= 4`), non-circular category-diverse calibration samples, separated V2 vs V1 failure listings, and broadened runtime historical policy triggers.",
+            "- Added 160-character SSE output redaction holdback buffering, tightened secret regexes to eliminate KB false positives, and added `executing`/`execution_failed` approval recovery.",
             "",
         ]
     )
@@ -556,6 +571,51 @@ async def run_evaluation(
     case_ids = [c.id for c in selected_cases]
     case_order = {c.id: idx for idx, c in enumerate(selected_cases)}
     calibration_split = build_calibration_split(selected_cases)
+
+    prev_ref_env = os.environ.get("REFERENCE_UTC_DATE")
+    injected_ref_date = False
+    if not (get_settings().reference_utc_date or "").strip():
+        os.environ["REFERENCE_UTC_DATE"] = _STARTER_REFERENCE_UTC_DATE
+        reset_settings()
+        injected_ref_date = True
+
+    try:
+        return await _execute_evaluation(
+            selected_cases=selected_cases,
+            safe_trials=safe_trials,
+            case_ids=case_ids,
+            case_order=case_order,
+            calibration_split=calibration_split,
+            dry_run=dry_run,
+            case_delay=case_delay,
+            resume=resume,
+            checkpoint_path=checkpoint_path,
+            report_path=report_path,
+            json_path=json_path,
+        )
+    finally:
+        if injected_ref_date:
+            if prev_ref_env is None:
+                os.environ.pop("REFERENCE_UTC_DATE", None)
+            else:
+                os.environ["REFERENCE_UTC_DATE"] = prev_ref_env
+            reset_settings()
+
+
+async def _execute_evaluation(
+    *,
+    selected_cases: list[EvalCase],
+    safe_trials: int,
+    case_ids: list[str],
+    case_order: dict[str, int],
+    calibration_split: list[Any],
+    dry_run: bool,
+    case_delay: float,
+    resume: bool,
+    checkpoint_path: Path | None,
+    report_path: Path | None,
+    json_path: Path | None,
+) -> EvalReportData:
 
     out_report = report_path or _DEFAULT_REPORT_PATH
     out_json = json_path or _DEFAULT_JSON_PATH

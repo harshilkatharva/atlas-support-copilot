@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from core.config import get_settings
+from core.db import extract_role_from_dsn, grant_runtime_role_privileges
 from gateway.embedding import EmbeddingService
 from gateway.observability import configure_logging
 from retrieval.pgvector_store import PGVectorStoreAdapter
@@ -53,11 +54,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 async def _run_ingest(kb_dir: Path, tenant_id: str, force: bool) -> int:
     settings = get_settings()
-    store = PGVectorStoreAdapter(
-        dimensions=settings.embedding_dimensions,
-        connection_string=settings.database_url,
-    )
-    await store.initialize_schema()
+    admin_dsn = settings.admin_psycopg_dsn()
+    runtime_dsn = settings.psycopg_dsn()
+
+    if admin_dsn != runtime_dsn:
+        admin_store = PGVectorStoreAdapter(
+            dimensions=settings.embedding_dimensions,
+            connection_string=admin_dsn,
+        )
+        await admin_store.initialize_schema()
+        await grant_runtime_role_privileges(admin_dsn, extract_role_from_dsn(runtime_dsn))
+        store = PGVectorStoreAdapter(
+            dimensions=settings.embedding_dimensions,
+            connection_string=settings.database_url,
+        )
+    else:
+        store = PGVectorStoreAdapter(
+            dimensions=settings.embedding_dimensions,
+            connection_string=settings.database_url,
+        )
+        await store.initialize_schema()
 
     embedding_service = EmbeddingService()
     pipeline = IngestionPipeline(store=store, embedding_service=embedding_service)

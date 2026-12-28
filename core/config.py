@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import date
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -66,6 +67,18 @@ class Settings(BaseSettings):
     session_compact_ratio: float = 0.5
     session_summary_max_tokens: int = 600
     prompt_version: str = "v1"
+    reference_utc_date: str | None = None
+
+    @field_validator("reference_utc_date", mode="before")
+    @classmethod
+    def _validate_reference_utc_date(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        clean = str(value).strip()
+        if not clean:
+            return None
+        date.fromisoformat(clean)
+        return clean
 
     # --- Guardrails, Reliability, Budgets & Observability ---
     max_input_chars: int = 4000

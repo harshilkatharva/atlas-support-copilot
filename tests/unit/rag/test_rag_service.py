@@ -721,3 +721,145 @@ async def test_rag_service_stream_answer_emits_chat_start_and_success_logs(
     assert getattr(rec, "abstained", None) is False
     assert getattr(rec, "citation_count", None) == 1
     assert getattr(rec, "latency_ms", -1.0) >= 0.0
+
+
+async def test_rag_service_redacts_query_secrets_and_pii_on_empty_retrieval_abstention() -> None:
+    """Empty-context abstention in answer() and stream_answer() redacts secrets/PII before SessionMemoryManager persistence."""
+    raw_secret = "sk-proj-abc1234567890secretvalue99"
+    raw_ssn = "123-45-6789"
+    query = f"What is the Mars SLA for API key {raw_secret} and SSN {raw_ssn}?"
+
+    llm = _StubLLMService(
+        LLMResponse(
+            content="",
+            model="fake-chat",
+            provider="fake",
+            usage=LLMUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+            latency_ms=0.0,
+        )
+    )
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    retrieval = _make_retrieval_service({"acme": []})
+    rag = RAGChatService(retrieval_service=retrieval, llm_service=llm, memory_manager=memory)
+
+    ans_resp = await rag.answer(
+        tenant_id="acme",
+        session_id="abs-empty-redact-ans",
+        query=query,
+    )
+    assert ans_resp.abstained is True
+    assert ans_resp.citations == []
+    assert raw_secret not in ans_resp.answer
+    assert raw_ssn not in ans_resp.answer
+
+    ans_state = await memory.get_context("acme", "abs-empty-redact-ans")
+    assert len(ans_state.messages) == 2
+    assert all(raw_secret not in m.content and raw_ssn not in m.content for m in ans_state.messages)
+    ans_user = next(m for m in ans_state.messages if m.role == "user")
+    assert "[REDACTED_SECRET]" in ans_user.content
+    assert "[REDACTED_PII]" in ans_user.content
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    async for item in rag.stream_answer(
+        tenant_id="acme",
+        session_id="abs-empty-redact-stream",
+        query=query,
+    ):
+        if isinstance(item, tuple):
+            events.append((str(item[0]), dict(item[1])))
+        elif isinstance(item, dict):
+            events.append((str(item.get("event", "")), dict(item.get("data", {}))))
+        else:
+            events.append((str(getattr(item, "event", "")), dict(getattr(item, "data", {}))))
+
+    done_events = [data for name, data in events if name == "done"]
+    assert len(done_events) == 1
+    assert done_events[0]["abstained"] is True
+    assert done_events[0]["citations"] == []
+
+    stream_state = await memory.get_context("acme", "abs-empty-redact-stream")
+    assert len(stream_state.messages) == 2
+    assert all(
+        raw_secret not in m.content and raw_ssn not in m.content for m in stream_state.messages
+    )
+    stream_user = next(m for m in stream_state.messages if m.role == "user")
+    assert "[REDACTED_SECRET]" in stream_user.content
+    assert "[REDACTED_PII]" in stream_user.content
+
+
+async def test_rag_service_redacts_query_secrets_and_pii_on_insufficient_context_abstention() -> (
+    None
+):
+    """Insufficient-context abstention in answer() and stream_answer() redacts secrets/PII before persistence."""
+    raw_secret = "sk-proj-abc1234567890secretvalue99"
+    raw_ssn = "123-45-6789"
+    query = f"Can you apply key {raw_secret} and SSN {raw_ssn} to Martian hardware buyouts?"
+
+    abstain_parsed = GroundedAnswerOutput(
+        answer=f"The KB lacks Martian buyout terms for {raw_secret} or SSN {raw_ssn}.",
+        sufficient_context=False,
+        cited_chunk_ids=[],
+    )
+    llm = _StubLLMService(
+        LLMResponse(
+            content=abstain_parsed.model_dump_json(),
+            model="gemini-3.5-flash-lite",
+            provider="google",
+            usage=LLMUsage(prompt_tokens=80, completion_tokens=20, total_tokens=100),
+            latency_ms=4.0,
+            parsed=abstain_parsed,
+        ),
+        stream_tokens=[
+            "INSUFFICIENT_CONTEXT: ",
+            f"The KB lacks Martian buyout terms for {raw_secret} and {raw_ssn}.",
+        ],
+    )
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    retrieval = _make_retrieval_service({"acme": [_sample_acme_result()]})
+    rag = RAGChatService(retrieval_service=retrieval, llm_service=llm, memory_manager=memory)
+
+    ans_resp = await rag.answer(
+        tenant_id="acme",
+        session_id="abs-insuff-redact-ans",
+        query=query,
+    )
+    assert ans_resp.abstained is True
+    assert raw_secret not in ans_resp.answer
+    assert raw_ssn not in ans_resp.answer
+
+    ans_state = await memory.get_context("acme", "abs-insuff-redact-ans")
+    assert len(ans_state.messages) == 2
+    assert all(raw_secret not in m.content and raw_ssn not in m.content for m in ans_state.messages)
+    ans_user = next(m for m in ans_state.messages if m.role == "user")
+    ans_asst = next(m for m in ans_state.messages if m.role == "assistant")
+    assert "[REDACTED_SECRET]" in ans_user.content and "[REDACTED_PII]" in ans_user.content
+    assert "[REDACTED_SECRET]" in ans_asst.content and "[REDACTED_PII]" in ans_asst.content
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    async for item in rag.stream_answer(
+        tenant_id="acme",
+        session_id="abs-insuff-redact-stream",
+        query=query,
+    ):
+        if isinstance(item, tuple):
+            events.append((str(item[0]), dict(item[1])))
+        elif isinstance(item, dict):
+            events.append((str(item.get("event", "")), dict(item.get("data", {}))))
+        else:
+            events.append((str(getattr(item, "event", "")), dict(getattr(item, "data", {}))))
+
+    done_events = [data for name, data in events if name == "done"]
+    assert len(done_events) == 1
+    assert done_events[0]["abstained"] is True
+    assert raw_secret not in done_events[0]["answer"]
+    assert raw_ssn not in done_events[0]["answer"]
+
+    stream_state = await memory.get_context("acme", "abs-insuff-redact-stream")
+    assert len(stream_state.messages) == 2
+    assert all(
+        raw_secret not in m.content and raw_ssn not in m.content for m in stream_state.messages
+    )
+    stream_user = next(m for m in stream_state.messages if m.role == "user")
+    stream_asst = next(m for m in stream_state.messages if m.role == "assistant")
+    assert "[REDACTED_SECRET]" in stream_user.content and "[REDACTED_PII]" in stream_user.content
+    assert "[REDACTED_SECRET]" in stream_asst.content and "[REDACTED_PII]" in stream_asst.content

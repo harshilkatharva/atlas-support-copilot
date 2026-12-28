@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
 import jinja2
 import pytest
+from pydantic import ValidationError
 
+from core.config import Settings, get_settings, reset_settings
 from prompts.manager import PromptTemplateManager
 
 
@@ -232,3 +235,103 @@ def test_prompt_manager_injects_current_utc_date_default_and_override() -> None:
     )
     for sys_prompt in override_prompts:
         assert override_date in sys_prompt
+
+
+def test_prompt_manager_respects_reference_utc_date_and_blank_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REFERENCE_UTC_DATE sets injected prompt date via Settings; blank '' falls back to real UTC date."""
+    prev_env = os.environ.get("REFERENCE_UTC_DATE")
+    tools = [{"name": "get_order_status", "description": "Fetch order"}]
+    ctx = '<untrusted_source_context doc_id="acme-refund-v2">14 calendar days.</untrusted_source_context>'
+
+    def _render_all(mgr: PromptTemplateManager) -> tuple[str, ...]:
+        return (
+            mgr.render_rag_chat_prompts(
+                tenant_id="acme",
+                query="Refund window?",
+                context=ctx,
+                session_summary="",
+            )[0],
+            mgr.render_agent_planner_prompts(
+                tenant_id="acme",
+                query="Refund window?",
+                available_tools=tools,
+                session_summary="",
+            )[0],
+            mgr.render_agent_refiner_prompts(
+                tenant_id="acme",
+                query="Refund window?",
+                context_blocks=ctx,
+                tool_outputs_text="none",
+                available_tools=tools,
+                session_summary="",
+            )[0],
+            mgr.render_agent_synthesizer_prompts(
+                tenant_id="acme",
+                query="Refund window?",
+                context_blocks=ctx,
+                tool_outputs_text="none",
+                session_summary="",
+            )[0],
+            mgr.render_agent_reflector_prompts(
+                tenant_id="acme",
+                query="Refund window?",
+                draft_answer="14 calendar days.",
+                context_blocks=ctx,
+                tool_outputs_text="none",
+            )[0],
+        )
+
+    try:
+        for configured_date in ("2026-12-09", "2025-03-15"):
+            monkeypatch.setenv("REFERENCE_UTC_DATE", configured_date)
+            reset_settings()
+            assert get_settings().reference_utc_date == configured_date
+
+            manager = PromptTemplateManager()
+            for sys_prompt in _render_all(manager):
+                assert configured_date in sys_prompt
+
+        monkeypatch.setenv("REFERENCE_UTC_DATE", "")
+        reset_settings()
+        assert not get_settings().reference_utc_date
+
+        today_utc = datetime.now(UTC).date().isoformat()
+        fallback_manager = PromptTemplateManager()
+        for sys_prompt in _render_all(fallback_manager):
+            assert today_utc in sys_prompt
+    finally:
+        monkeypatch.undo()
+        if prev_env is None:
+            os.environ.pop("REFERENCE_UTC_DATE", None)
+        else:
+            os.environ["REFERENCE_UTC_DATE"] = prev_env
+        reset_settings()
+
+
+@pytest.mark.parametrize(
+    "bad_date",
+    ["12/09/2026", "2026/12/09", "not-a-date", "2026-13-01", "2026-02-30", "12-09-2026"],
+)
+def test_settings_rejects_invalid_reference_utc_date(
+    bad_date: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Settings validation rejects non-ISO or invalid calendar REFERENCE_UTC_DATE values."""
+    prev_env = os.environ.get("REFERENCE_UTC_DATE")
+    try:
+        with pytest.raises(ValidationError):
+            Settings(reference_utc_date=bad_date)
+
+        monkeypatch.setenv("REFERENCE_UTC_DATE", bad_date)
+        reset_settings()
+        with pytest.raises(ValidationError):
+            get_settings()
+    finally:
+        monkeypatch.undo()
+        if prev_env is None:
+            os.environ.pop("REFERENCE_UTC_DATE", None)
+        else:
+            os.environ["REFERENCE_UTC_DATE"] = prev_env
+        reset_settings()

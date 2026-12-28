@@ -1050,3 +1050,173 @@ async def test_rag_mode_includes_query_embedding_and_compaction_costs() -> None:
         assert traces_resp.status_code == 200
         rec = next(t for t in traces_resp.json()["traces"] if t["session_id"] == "s-rag-cost")
         assert rec["cost_usd"] == pytest.approx(expected_total)
+
+
+async def test_streaming_agent_chat_charges_budget_once_when_completed() -> None:
+    """Streaming POST /chat (mode='agent', stream=True) charges BudgetTracker exactly once on normal completion."""
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    retrieval, _ = make_retrieval_service([make_sample_chunk(tenant_id="acme", chunk_id="acme-c1")])
+    mcp_client, _ = make_mcp_client()
+    llm = _ScriptedChatLLM(answer_text="Acme refund window is 14 calendar days.", cost_usd=0.001)
+    # 2 LLM calls (ExecutionPlan + GroundedAnswerOutput) = $0.002 total run cost.
+    # Pre-spend $0.0005 out of $0.0035 -> remaining $0.0030 satisfies cost ($0.002) < budget < 2 * cost ($0.004).
+    budgets = BudgetTracker(
+        max_request_budget_usd=0.05,
+        tenant_daily_budget_usd=0.0035,
+        daily_spend_cap_usd=1.0,
+        project_spend_hard_cap_usd=10.0,
+    )
+    budgets.check_and_record("acme", 0.0005)
+    traces = InMemoryTraceStore()
+    runtime = AgentRuntime(
+        retrieval_service=retrieval,
+        mcp_client=mcp_client,
+        llm_service=llm,
+        memory_manager=memory,
+    )
+    app = create_app(
+        overrides=RuntimeOverrides(
+            memory_manager=memory,
+            retrieval_service=retrieval,
+            llm_service=llm,
+            mcp_client=mcp_client,
+            agent_runtime=runtime,
+            guardrail_service=GuardrailService(),
+            budget_tracker=budgets,
+            trace_store=traces,
+        )
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        async with client.stream(
+            "POST",
+            "/chat",
+            headers={"X-Tenant-ID": "acme"},
+            json={
+                "query": "What is Acme's refund window?",
+                "session_id": "s-agent-stream-done-once",
+                "mode": "agent",
+                "stream": True,
+            },
+        ) as sse_resp:
+            assert sse_resp.status_code == 200
+            lines = [line async for line in sse_resp.aiter_lines()]
+
+        events = _extract_sse_events(lines)
+        event_names = [name for name, _ in events]
+        assert "error" not in event_names
+        assert "plan" in event_names
+        assert "token" in event_names
+        assert "done" in event_names
+
+        done_payload = next(data for name, data in events if name == "done")
+        assert isinstance(done_payload, dict)
+        assert done_payload["abstained"] is False
+        assert done_payload["status"] not in {"error", "budget_exceeded"}
+        assert done_payload["cost_usd"] == pytest.approx(0.002)
+
+        status = budgets.get_status("acme")
+        assert status.tenant_daily_usd == pytest.approx(0.0025)
+        assert status.project_total_usd == pytest.approx(0.0025)
+
+        traces_resp = await client.get("/traces", headers={"X-Tenant-ID": "acme"})
+        assert traces_resp.status_code == 200
+        rec = next(
+            t for t in traces_resp.json()["traces"] if t["session_id"] == "s-agent-stream-done-once"
+        )
+        assert rec["cost_usd"] == pytest.approx(0.002)
+        assert rec["status"] != "budget_exceeded"
+
+
+async def test_streaming_agent_chat_approval_tight_budget_emits_approval_and_charges_once() -> None:
+    """Streaming agent pause charges BudgetTracker once when cost < remaining budget < 2 * cost."""
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+    retrieval, _ = make_retrieval_service([make_sample_chunk(tenant_id="acme", chunk_id="acme-c1")])
+    llm = _AgentApprovalBudgetLLM()
+    mcp_client, _ = make_mcp_client()
+    approval_store = InMemoryApprovalStore()
+    approval_service = ApprovalService(
+        store=approval_store, mcp_client=mcp_client, memory_manager=memory
+    )
+    # _AgentApprovalBudgetLLM charges $0.0005 x 4 calls = $0.0020.
+    # Pre-spend $0.0005 out of $0.0035 -> remaining $0.0030 satisfies $0.0020 < $0.0030 < $0.0040.
+    budgets = BudgetTracker(
+        max_request_budget_usd=0.05,
+        tenant_daily_budget_usd=0.0035,
+        daily_spend_cap_usd=1.0,
+        project_spend_hard_cap_usd=10.0,
+    )
+    budgets.check_and_record("acme", 0.0005)
+    traces = InMemoryTraceStore()
+    runtime = AgentRuntime(
+        retrieval_service=retrieval,
+        mcp_client=mcp_client,
+        llm_service=llm,
+        memory_manager=memory,
+        reflector=EvidenceReflector(llm_service=llm),
+    )
+    app = create_app(
+        overrides=RuntimeOverrides(
+            memory_manager=memory,
+            retrieval_service=retrieval,
+            llm_service=llm,
+            mcp_client=mcp_client,
+            approval_store=approval_store,
+            approval_service=approval_service,
+            agent_runtime=runtime,
+            guardrail_service=GuardrailService(),
+            budget_tracker=budgets,
+            trace_store=traces,
+        )
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        async with client.stream(
+            "POST",
+            "/chat",
+            headers={"X-Tenant-ID": "acme"},
+            json={
+                "query": "Refund TKT-1001",
+                "session_id": "s-agent-stream-appr-once",
+                "mode": "agent",
+                "stream": True,
+            },
+        ) as sse_resp:
+            assert sse_resp.status_code == 200
+            lines = [line async for line in sse_resp.aiter_lines()]
+
+        events = _extract_sse_events(lines)
+        event_names = [name for name, _ in events]
+        assert "error" not in event_names
+        assert "plan" in event_names
+        assert "tool_call" in event_names
+        assert "approval_required" in event_names
+        assert "done" in event_names
+
+        appr_payload = next(data for name, data in events if name == "approval_required")
+        assert isinstance(appr_payload, dict)
+        assert appr_payload["approval_id"]
+
+        done_payload = next(data for name, data in events if name == "done")
+        assert isinstance(done_payload, dict)
+        assert done_payload["status"] == "awaiting_approval"
+        assert done_payload["cost_usd"] == pytest.approx(0.002)
+
+        status = budgets.get_status("acme")
+        assert status.tenant_daily_usd == pytest.approx(0.0025)
+        assert status.project_total_usd == pytest.approx(0.0025)
+        assert len(await approval_service.list_pending("acme")) == 1
+
+        traces_resp = await client.get("/traces", headers={"X-Tenant-ID": "acme"})
+        assert traces_resp.status_code == 200
+        rec = next(
+            t for t in traces_resp.json()["traces"] if t["session_id"] == "s-agent-stream-appr-once"
+        )
+        assert rec["cost_usd"] == pytest.approx(0.002)
+        assert rec["status"] == "awaiting_approval"

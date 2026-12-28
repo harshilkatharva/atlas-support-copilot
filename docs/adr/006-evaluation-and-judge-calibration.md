@@ -40,3 +40,9 @@ Atlas requires an automated evaluation harness (`eval/`) with `>= 40` tagged tes
 ## Consequences
 - **Positive:** Separates deterministic safety/contract invariants from semantic answer quality, proves V1 -> V2 improvement statistically, and stays low-cost using `gemini-3.5-flash-lite`.
 - **Negative:** Running `>= 45` cases × 3 trials × 2 versions (`>= 270` runs) takes several minutes and requires careful rate-limit/cost pacing in `eval/run_eval.py`.
+
+## Update / Amendment (Deterministic Judge Rubric, Calibration Diversity & Date Anchoring)
+- **Amendment Date:** 2026-12-27
+- **Deterministic Rubric Pass Validator:** `JudgeScore` enforces `passed = (faithfulness >= 4 and answer_correctness >= 4)` via a Pydantic `@model_validator(mode="after")` so LLM scoring cannot disagree with its numeric rubric.
+- **Non-Circular Category-Diverse Calibration & Failure Breakdown:** `build_calibration_split()` samples across distinct categories (`>= 22` rows) with paraphrased positives and category-specific failure modes, and `eval/runner.py` separates `Version 2 Failures` from `Version 1 Baseline Failures` while surfacing Dataset/Grader overview and post-analysis remediation notes in `eval/REPORT.md`.
+- **Fixture Reference Date Anchoring (`REFERENCE_UTC_DATE`):** Because `orders.json` and `tickets.json` are seeded around `2026-12-09`, `run_evaluation()` defaults unset `REFERENCE_UTC_DATE` to `2026-12-09` so purchase-window checks (`7`/`14`/`30` days) stay deterministic regardless of wall-clock execution date.

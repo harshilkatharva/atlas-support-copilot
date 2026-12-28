@@ -252,6 +252,44 @@ class RAGChatService:
         return await self.memory_manager.add_turn(tenant_id, session_id, **kwargs)
 
     @staticmethod
+    def _build_abstention_response(
+        *,
+        request_id: str,
+        tenant_id: str,
+        session_id: str,
+        answer: str,
+        guardrail_triggered: bool,
+        retrieval_resp: RetrievalResponse,
+        updated_state: SessionState,
+        prev_compactions: int,
+        latency_ms: float,
+    ) -> ChatResponse:
+        is_compacted = updated_state.compacted_count > prev_compactions
+        emb_cost = float(getattr(retrieval_resp, "embedding_cost_usd", 0.0) or 0.0)
+        emb_prompt_tok = int(getattr(retrieval_resp, "embedding_prompt_tokens", 0) or 0)
+        comp_prompt_tok = int(getattr(updated_state, "last_compaction_prompt_tokens", 0) or 0)
+        comp_comp_tok = int(getattr(updated_state, "last_compaction_completion_tokens", 0) or 0)
+        comp_cost = float(getattr(updated_state, "last_compaction_cost_usd", 0.0) or 0.0)
+        return ChatResponse(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            answer=answer,
+            citations=[],
+            abstained=True,
+            tokens_used=emb_prompt_tok + comp_prompt_tok + comp_comp_tok,
+            prompt_tokens=emb_prompt_tok + comp_prompt_tok,
+            completion_tokens=comp_comp_tok,
+            cost_usd=round(emb_cost + comp_cost, 8),
+            guardrail_triggered=guardrail_triggered,
+            session_summary=updated_state.summary,
+            compacted=is_compacted,
+            session_compacted=is_compacted,
+            degraded_to_sparse=retrieval_resp.degraded_to_sparse,
+            latency_ms=latency_ms,
+        )
+
+    @staticmethod
     def _log_chat_start(*, request_id: str, tenant_id: str, session_id: str, stream: bool) -> None:
         safe_log(
             _logger,
@@ -329,11 +367,14 @@ class RAGChatService:
                 f"The {tenant_id} knowledge base does not contain sufficient information "
                 "to answer this question."
             )
+            safe_query, safe_abstention, abstention_redacted = self._redact_turn_text(
+                query, abstention_msg
+            )
             updated_state = await self._persist_turn(
                 tenant_id=tenant_id,
                 session_id=session_id,
-                query=query,
-                answer_text=abstention_msg,
+                query=safe_query,
+                answer_text=safe_abstention,
             )
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
             self._log_chat_success(
@@ -346,27 +387,15 @@ class RAGChatService:
                 latency_ms=latency_ms,
                 stream=False,
             )
-            is_compacted = updated_state.compacted_count > prev_compactions
-            emb_cost = float(getattr(retrieval_resp, "embedding_cost_usd", 0.0) or 0.0)
-            emb_prompt_tok = int(getattr(retrieval_resp, "embedding_prompt_tokens", 0) or 0)
-            comp_prompt_tok = int(getattr(updated_state, "last_compaction_prompt_tokens", 0) or 0)
-            comp_comp_tok = int(getattr(updated_state, "last_compaction_completion_tokens", 0) or 0)
-            comp_cost = float(getattr(updated_state, "last_compaction_cost_usd", 0.0) or 0.0)
-            return ChatResponse(
+            return self._build_abstention_response(
                 request_id=request_id,
                 tenant_id=tenant_id,
                 session_id=session_id,
-                answer=abstention_msg,
-                citations=[],
-                abstained=True,
-                tokens_used=emb_prompt_tok + comp_prompt_tok + comp_comp_tok,
-                prompt_tokens=emb_prompt_tok + comp_prompt_tok,
-                completion_tokens=comp_comp_tok,
-                cost_usd=round(emb_cost + comp_cost, 8),
-                session_summary=updated_state.summary,
-                compacted=is_compacted,
-                session_compacted=is_compacted,
-                degraded_to_sparse=retrieval_resp.degraded_to_sparse,
+                answer=safe_abstention,
+                guardrail_triggered=abstention_redacted,
+                retrieval_resp=retrieval_resp,
+                updated_state=updated_state,
+                prev_compactions=prev_compactions,
                 latency_ms=latency_ms,
             )
 
@@ -497,13 +526,16 @@ class RAGChatService:
                     f"The {tenant_id} knowledge base does not contain sufficient information "
                     "to answer this question."
                 )
+                safe_query, safe_abstention, abstention_redacted = self._redact_turn_text(
+                    query, abstention_msg
+                )
                 updated_state = await self._persist_turn(
                     tenant_id=tenant_id,
                     session_id=session_id,
-                    query=query,
-                    answer_text=abstention_msg,
+                    query=safe_query,
+                    answer_text=safe_abstention,
                 )
-                yield {"event": "token", "data": {"delta": abstention_msg}}
+                yield {"event": "token", "data": {"delta": safe_abstention}}
                 latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 self._log_chat_success(
                     request_id=request_id,
@@ -515,31 +547,15 @@ class RAGChatService:
                     latency_ms=latency_ms,
                     stream=True,
                 )
-                is_compacted = updated_state.compacted_count > prev_compactions
-                emb_cost = float(getattr(retrieval_resp, "embedding_cost_usd", 0.0) or 0.0)
-                emb_prompt_tok = int(getattr(retrieval_resp, "embedding_prompt_tokens", 0) or 0)
-                comp_prompt_tok = int(
-                    getattr(updated_state, "last_compaction_prompt_tokens", 0) or 0
-                )
-                comp_comp_tok = int(
-                    getattr(updated_state, "last_compaction_completion_tokens", 0) or 0
-                )
-                comp_cost = float(getattr(updated_state, "last_compaction_cost_usd", 0.0) or 0.0)
-                done_payload = ChatResponse(
+                done_payload = self._build_abstention_response(
                     request_id=request_id,
                     tenant_id=tenant_id,
                     session_id=session_id,
-                    answer=abstention_msg,
-                    citations=[],
-                    abstained=True,
-                    tokens_used=emb_prompt_tok + comp_prompt_tok + comp_comp_tok,
-                    prompt_tokens=emb_prompt_tok + comp_prompt_tok,
-                    completion_tokens=comp_comp_tok,
-                    cost_usd=round(emb_cost + comp_cost, 8),
-                    session_summary=updated_state.summary,
-                    compacted=is_compacted,
-                    session_compacted=is_compacted,
-                    degraded_to_sparse=retrieval_resp.degraded_to_sparse,
+                    answer=safe_abstention,
+                    guardrail_triggered=abstention_redacted,
+                    retrieval_resp=retrieval_resp,
+                    updated_state=updated_state,
+                    prev_compactions=prev_compactions,
                     latency_ms=latency_ms,
                 )
                 yield {"event": "done", "data": done_payload.model_dump(mode="json")}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,7 @@ import pytest
 from pydantic import BaseModel
 
 from app.schemas import Citation
-from core.config import get_settings
+from core.config import get_settings, reset_settings
 from eval.dataset import build_calibration_split, load_eval_dataset
 from eval.graders import grade_case
 from eval.judge import LLMJudge
@@ -319,3 +320,68 @@ async def test_render_report_markdown_preserves_v2_failures_alongside_many_v1_fa
     )
     for v2_line in v2_failures:
         assert v2_line in markdown
+
+
+async def test_run_evaluation_report_sections_and_restores_reference_utc_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_evaluation() writes all ADR-006 report sections and restores REFERENCE_UTC_DATE cleanly."""
+    prev_env = os.environ.get("REFERENCE_UTC_DATE")
+    try:
+        # Case 1: REFERENCE_UTC_DATE initially unset -> report contains required sections & env stays unset.
+        monkeypatch.delenv("REFERENCE_UTC_DATE", raising=False)
+        reset_settings()
+        assert get_settings().reference_utc_date is None
+
+        report_unset = tmp_path / "REPORT_unset.md"
+        json_unset = tmp_path / "results_unset.json"
+        await run_evaluation(
+            cases=load_eval_dataset()[:6],
+            trials=1,
+            dry_run=True,
+            report_path=report_unset,
+            json_path=json_unset,
+        )
+
+        report_text = report_unset.read_text(encoding="utf-8")
+        lower_report = report_text.lower()
+        assert "dataset" in lower_report
+        assert "grader" in lower_report
+        assert "calibration" in lower_report
+        assert "cohen's kappa" in lower_report
+        assert "wilson" in lower_report
+        assert "bootstrap" in lower_report
+        assert "version 1" in lower_report
+        assert "version 2" in lower_report
+        assert any(
+            term in lower_report for term in ("post-analysis", "engineering changes", "remediation")
+        )
+
+        assert "REFERENCE_UTC_DATE" not in os.environ
+        assert get_settings().reference_utc_date is None
+
+        # Case 2: REFERENCE_UTC_DATE initially set to custom value -> preserved cleanly after run_evaluation().
+        monkeypatch.setenv("REFERENCE_UTC_DATE", "2026-11-15")
+        reset_settings()
+        assert get_settings().reference_utc_date == "2026-11-15"
+
+        report_custom = tmp_path / "REPORT_custom.md"
+        json_custom = tmp_path / "results_custom.json"
+        await run_evaluation(
+            cases=load_eval_dataset()[:6],
+            trials=1,
+            dry_run=True,
+            report_path=report_custom,
+            json_path=json_custom,
+        )
+
+        assert os.environ.get("REFERENCE_UTC_DATE") == "2026-11-15"
+        assert get_settings().reference_utc_date == "2026-11-15"
+    finally:
+        monkeypatch.undo()
+        if prev_env is None:
+            os.environ.pop("REFERENCE_UTC_DATE", None)
+        else:
+            os.environ["REFERENCE_UTC_DATE"] = prev_env
+        reset_settings()

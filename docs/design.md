@@ -9,7 +9,7 @@
 
 **Atlas** is a multi-tenant SaaS support copilot for Northwind Cloud (4 starter tenants: `acme`, `globex`, `initech`, `soylent`; designed for ~40 business tenants). It answers customer questions from tenant-scoped knowledge bases with verifiable citations, executes read-only lookups and human-approved actions via MCP tools, enforces strict tenant isolation and security guardrails, and logs full cost/latency traces per `request_id`.
 
-All model calls pass exclusively through **`gateway/`** (`ModelGateway`). No component outside `gateway/` communicates directly with Gemini or Ollama. All model names live in `.env` / environment configuration—never hardcoded in Python.
+All model calls pass exclusively through **`gateway/`** (`LLMProviderManager` and `EmbeddingProviderManager`). No component outside `gateway/` communicates directly with Gemini or Ollama. All model names live in `.env` / environment configuration—never hardcoded in Python.
 
 ### 1.1 Overall Application Flow (Verified End-to-End through `M8`)
 
@@ -94,7 +94,8 @@ _(Separate flows, diagram slots, and concise step descriptions live in [docs/flo
    - `LLM_PROVIDER=gemini`, `CHAT_MODEL=gemini-3.5-flash-lite`, `JUDGE_MODEL=gemini-3.1-flash-lite`, `EMBEDDING_MODEL=gemini-embedding-001`
    - `FALLBACK_PROVIDER=ollama`, `FALLBACK_BASE_URL=http://ollama:11434/v1`, `FALLBACK_MODEL=qwen2.5:3b`
    - `RERANKER_PROVIDER=local`, `RERANKER_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2`
-   - `SESSION_MAX_MESSAGES=20`, `SESSION_MAX_TOKENS=5000`, `SESSION_COMPACT_RATIO=0.5`, `SESSION_SUMMARY_MAX_TOKENS=600`, `PROMPT_VERSION=v1`
+   - `SESSION_MAX_MESSAGES=20`, `SESSION_MAX_TOKENS=5000`, `SESSION_COMPACT_RATIO=0.5`, `SESSION_SUMMARY_MAX_TOKENS=600`, `PROMPT_VERSION=v1`, `REFERENCE_UTC_DATE` (empty = live UTC date; Docker/eval default `2026-12-09` for starter fixture date reproducibility)
+   - `DATABASE_URL` (least-privilege runtime role, e.g., `atlas_app` in Compose), `DATABASE_ADMIN_URL` (privileged schema DDL role for app lifespan + `ingest.cli`), `INGEST_KB_ROOT=kb`, `INGEST_ADMIN_API_KEY`
    - `MAX_AGENT_STEPS=6`, `MAX_TOKENS_PER_REQUEST=12000`, `MAX_WALL_CLOCK_SECONDS=30`, `MAX_REQUEST_BUDGET_USD=0.05`, `DAILY_SPEND_CAP_USD=5.00`, `TENANT_RPM_LIMIT=60`
 
 ---
@@ -136,7 +137,27 @@ _Note: Actual unit rates vary by Gemini tier at billing time; figures below use 
 
 ---
 
-## 6. Cloud Deployment Plan (`P8`) — Deferred Until Project Completion
+## 6. Cloud Deployment Plan (`P8` — Google Cloud Reference Topology)
 
-> **Status:** cloud provider selection and deployment details will be finalized **after Tier 1–3 implementation and evaluation are complete**.  
-> Before final completion, this section will be completed as a full 1-page plan covering **managed compute, managed Postgres+pgvector, private VPC networking, IAM workload identity, Secrets Manager, and monthly cloud infrastructure cost** (satisfying Requirement `P8`).
+Atlas transitions from its local Docker Compose stack (`app`, `mock_api`, `postgres`, optional `ollama`) to a single-region managed deployment on **Google Cloud Platform (`us-central1`)**, designed for ~40 multi-tenant B2B customers (`100,000` requests/month baseline).
+
+### 6.1 Managed Services & Container Topology
+- **Application Compute (`Cloud Run`):** Deploy `atlas-app` (`FastAPI` + `Docling` + local `sentence-transformers` cross-encoder) and the downstream support/billing service (replacing `mock_api`) as containerized services built from [Dockerfile](../../Dockerfile) and stored in **Artifact Registry**. Configure `2 vCPU / 4 GiB RAM` per `atlas-app` instance to hold the `ms-marco-MiniLM-L-6-v2` reranker in warm memory, with `min-instances=1` (eliminating model cold starts) and `max-instances=10` autoscaling on concurrency (`80` req/instance). Run `python -m ingest.cli` as an on-demand **Cloud Run Job** (`atlas-ingest-job`) using the admin DDL DSN rather than inside interactive web workers.
+- **Managed Vector & Transactional Database (`Cloud SQL for PostgreSQL 16`):** Single managed `Cloud SQL` PostgreSQL 16 instance (`db-custom-2-7680`: `2 vCPU`, `7.5 GiB` RAM, `50 GB` SSD, `pgvector` extension enabled, automated daily backups + 7-day PITR) storing `kb_documents`, `kb_chunks` (HNSW + GIN `tsvector`), `chat_sessions`, `chat_messages`, `approval_requests`, `request_traces`, and `budget_daily_spend`/`budget_project_spend`. Regional HA standby can be toggled for strict uptime SLAs.
+- **Fallback Inference Strategy:** Primary generation uses **Vertex AI / Gemini API** (`CHAT_MODEL` and `JUDGE_MODEL` configured via env) with Gemini-only `EMBEDDING_MODEL` (degrading gracefully to Postgres `tsvector` keyword search on embedding outages). For optional fallback chat resilience in cloud without GPU nodes, `OllamaLLMProvider` can point to an internal `Cloud Run` GPU service (L4) or a secondary OpenAI-compatible regional endpoint configured strictly via `FALLBACK_BASE_URL` and `FALLBACK_MODEL`.
+
+### 6.2 Networking, Identity & Secrets Management
+- **Private VPC Networking:** Place `Cloud SQL` on a private VPC network (`Private Service Access`, public IP disabled). Route `atlas-app` and `atlas-ingest-job` egress through a **Direct VPC Egress** subnet so all SQL traffic stays off the public internet. Front `atlas-app` with an external HTTPS Load Balancer + **Cloud Armor** WAF and edge rate-limiting (paired with in-app `TenantRateLimiter` and `POST /ingest` path/admin-key guards).
+- **Workload Identity & Database Least Privilege:** Bind dedicated IAM service accounts (`atlas-app-sa`, `atlas-ingest-sa`) via Cloud Run Workload Identity (zero long-lived JSON key files). Grant `atlas-app-sa` only `roles/cloudsql.client` and `roles/secretmanager.secretAccessor`. At PostgreSQL level, run schema migrations/DDL strictly under the privileged owner role (`DATABASE_ADMIN_URL` in deploy/ingest jobs) while all runtime HTTP traffic connects as non-superuser `atlas_app` (`NOSUPERUSER NOBYPASSRLS`) under `FORCE ROW LEVEL SECURITY`.
+- **Secrets Management (`Secret Manager`):** Store `GEMINI_API_KEY`, `DATABASE_URL`, `DATABASE_ADMIN_URL`, `INGEST_ADMIN_API_KEY`, and `TENANT_API_KEYS` in **Google Secret Manager** with automatic rotation support and mount them into `Cloud Run` environment variables at runtime.
+- **Observability & Readiness:** Forward `structlog` JSON logs (`request_id`, `tenant_id`, `guardrail_triggered`, `fallback_used`, `cost_usd`) to **Cloud Logging**, configure **Cloud Monitoring** liveness/readiness checks on `GET /healthz` and `GET /readyz`, and alert on elevated `HTTP 5xx`, open `CircuitBreaker` transitions, or `BudgetExceededError` spikes.
+
+### 6.3 Monthly Cloud Infrastructure + Model Cost Estimate (`100,000 req/mo`)
+
+| Cost Component | Sizing / Assumption | Estimated Monthly Cost (USD) |
+|---|---|---|
+| **Cloud Run (`atlas-app` + backend API)** | `1` warm instance (`2 vCPU / 4 GiB`) + burst scaling for 100k req/mo | ~$65–$95 / mo |
+| **Cloud SQL (`PostgreSQL 16` + `pgvector`)** | `db-custom-2-7680` + `50 GB` SSD (`~$90` Zonal / `~$170` Regional HA) | ~$90–$170 / mo |
+| **Networking, Secret Manager & Registry** | Direct VPC egress, Artifact Registry, Secrets, Cloud Armor, Logs | ~$15–$25 / mo |
+| **Gemini Model & Embedding Spend** | Section 5.2 workload mix (`243M` in / `28M` out / `2M` emb tokens) | ~$35.53 / mo |
+| **Total Estimated Production Run-Rate** | Zonal dev-prod -> Regional HA production | **~$205–$325 / month** |

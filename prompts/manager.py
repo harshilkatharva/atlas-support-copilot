@@ -70,13 +70,16 @@ class PromptTemplateManager:
         except jinja2.TemplateNotFound as err:
             raise FileNotFoundError(f"Prompt template not found: {template_name}") from err
         render_context = dict(context)
-        render_context.setdefault("current_utc_date", datetime.now(UTC).date().isoformat())
+        render_context.setdefault("current_utc_date", self._resolve_utc_date(None))
         return template.render(**render_context).strip()
 
     @staticmethod
     def _resolve_utc_date(current_utc_date: str | None) -> str:
         clean = (current_utc_date or "").strip()
-        return clean or datetime.now(UTC).date().isoformat()
+        if clean:
+            return clean
+        configured = (get_settings().reference_utc_date or "").strip()
+        return configured or datetime.now(UTC).date().isoformat()
 
     def render_rag_chat_prompts(
         self,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import date
 from functools import lru_cache
 
@@ -87,8 +88,29 @@ class Settings(BaseSettings):
     max_request_budget_usd: float = 0.05
     tenant_daily_budget_usd: float = 2.00
     daily_spend_cap_usd: float = 5.00
-    project_spend_hard_cap_usd: float = 25.00
+    project_spend_hard_cap_usd: float | None = None
     tenant_rpm_limit: int = 60
+
+    @field_validator("project_spend_hard_cap_usd", mode="before")
+    @classmethod
+    def _validate_project_spend_hard_cap_usd(cls, value: object) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("project_spend_hard_cap_usd cannot be a boolean")
+        if isinstance(value, str):
+            clean = value.strip()
+            if not clean or clean.lower() in {"none", "null"}:
+                return None
+            parsed = float(clean)
+        elif isinstance(value, (int, float)):
+            parsed = float(value)
+        else:
+            raise ValueError("project_spend_hard_cap_usd must be a number or null")
+        if not math.isfinite(parsed) or parsed < 0:
+            raise ValueError("project_spend_hard_cap_usd must be finite and >= 0")
+        return parsed
+
     tenant_burst_limit: int = 10
     trace_export_path: str | None = None
 

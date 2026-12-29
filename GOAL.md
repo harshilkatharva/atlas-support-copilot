@@ -4,7 +4,7 @@
 
 - **Current Phase:** `M1`–`M8` Verified (All Tiers `C1`–`C7`, `A1`–`A7`, `P1`–`P8` Complete)
 - **Active Milestone:** `M8` Verified (`P8` Cloud Plan Finalized in `docs/design.md` Section 6)
-- **Budget Tracker:** `$0.312058 / $25.00 USD` (Live `eval/REPORT.md` evaluation run, plus minor live integration smoke checks; strictly below `< $25.00 USD` cap)
+- **Dev / Eval Build Spend:** `$0.312058 / $25.00 USD` (Live `eval/REPORT.md` evaluation run, plus minor live integration smoke checks; runtime `PROJECT_SPEND_HARD_CAP_USD` defaults to `None` / unlimited in production, while rolling daily caps remain active)
 - **Tenants (Starter Bundle):** `acme`, `globex`, `initech`, `soylent`
 
 ---
@@ -61,7 +61,7 @@
 | `P3` | Security: prompt injection defense (retrieved docs & tool output), least-privilege tools, secrets handling, threat model | `guardrails/`, `retrieval/`, `agent/`, `SECURITY.md` | `[x]` | Verified via retrieval/tool sanitization (`retrieval/sanitizer.py`, `agent/synthesizer.py`, `guardrails/input.py`, `guardrails/output.py`) and updated threat model in [SECURITY.md](SECURITY.md) |
 | `P4` | Observability: structured JSON logs + traces (`request_id`, `tenant_id`, `model`, `tokens`, `latency_ms`, `cost_usd`) | `gateway/`, `app/` | `[x]` | Verified via `gateway/observability.py`, `gateway/traces.py` (`PostgresTraceStore` RLS / `InMemoryTraceStore` + `export_traces_jsonl`), and tenant-scoped `GET /traces` |
 | `P5` | Reliability: timeouts, jittered retries, circuit breaker + local lightweight fallback model (`Ollama`), per-tenant rate limit | `gateway/`, `app/` | `[x]` | Verified via `tests/unit/gateway/test_ollama_circuit_breaker_and_budgets.py` & `tests/unit/app/test_rate_limit_guardrails_and_traces_api.py` (`OllamaLLMProvider`, `CircuitBreaker`, `TenantRateLimiter` HTTP `429` + `Retry-After`) |
-| `P6` | Cost control: caching/batching, per-request & daily budgets, 100k req/month cost estimate | `gateway/`, `docs/design.md` | `[x]` | Verified via `BudgetTracker` (`max_request_budget_usd`, `tenant_daily_budget_usd`, `daily_spend_cap_usd`, `project_spend_hard_cap_usd`), `GET /budgets`, `PricingCalculator`, and cost model in [docs/design.md](docs/design.md) |
+| `P6` | Cost control: caching/batching, per-request & daily budgets, 100k req/month cost estimate | `gateway/`, `docs/design.md` | `[x]` | Verified via `BudgetTracker` (`max_request_budget_usd`, `tenant_daily_budget_usd`, `daily_spend_cap_usd`, optional `project_spend_hard_cap_usd=None` default), `GET /budgets`, `PricingCalculator`, and cost model in [docs/design.md](docs/design.md) |
 | `P7` | Deployment: Dockerfile, `docker-compose.yml` clean-clone stack, health checks, green CI (tests + evals on PR) | `Dockerfile`, `docker-compose.yml`, `.github/` | `[x]` | Verified `Dockerfile`, `docker-compose.yml` (`postgres`, `mock_api`, `app`, `ollama` fallback profile, `docker compose config -q`), and `.github/workflows/ci.yml` (`ruff`, `mypy`, `pytest`, offline `eval` smoke) |
 | `P8` | One-page cloud deployment plan in `docs/design.md` | `docs/design.md` | `[x]` | Verified one-page GCP reference deployment plan (`Cloud Run`, `Cloud SQL` PostgreSQL 16 + `pgvector`, private VPC, Workload Identity IAM, `Secret Manager`, monitoring, and monthly run-rate breakdown) in [docs/design.md](docs/design.md#6-cloud-deployment-plan-p8--google-cloud-reference-topology) |
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from app.dependencies import RuntimeOverrides
 from app.main import create_app
 from app.rate_limit import TenantRateLimiter
 from app.sse_client import parse_sse_lines
-from core.config import reset_settings
+from core.config import Settings, reset_settings
 from gateway.budgets import BudgetTracker
 from gateway.circuit_breaker import CircuitBreaker
 from gateway.exceptions import AtlasError, RateLimitExceededError
@@ -1220,3 +1221,93 @@ async def test_streaming_agent_chat_approval_tight_budget_emits_approval_and_cha
         )
         assert rec["cost_usd"] == pytest.approx(0.002)
         assert rec["status"] == "awaiting_approval"
+
+
+async def test_budgets_endpoint_exposes_none_project_hard_cap_and_allows_cross_day_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /budgets returns project_hard_cap_usd=None with numeric daily limits and allows cross-day chat past $25."""
+    monkeypatch.delenv("PROJECT_SPEND_HARD_CAP_USD", raising=False)
+    reset_settings()
+    try:
+        init_kwargs: dict[str, Any] = {"_env_file": None}
+        clean_settings = Settings(**init_kwargs)
+        monkeypatch.setattr("core.config.get_settings", lambda: clean_settings)
+        monkeypatch.setattr("gateway.budgets.get_settings", lambda: clean_settings, raising=False)
+
+        default_tracker = BudgetTracker()
+        default_app, _, _, _ = _build_test_app(cost_usd=0.002, budget_tracker=default_tracker)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=default_app),
+            base_url="http://testserver",
+        ) as client:
+            resp = await client.get("/budgets", headers={"X-Tenant-ID": "acme"})
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["tenant_id"] == "acme"
+            assert "project_hard_cap_usd" in body
+            assert body["project_hard_cap_usd"] is None
+            assert isinstance(body["project_total_usd"], (int, float))
+            assert isinstance(body["tenant_daily_limit_usd"], (int, float))
+            assert body["tenant_daily_limit_usd"] > 0.0
+            assert isinstance(body["global_daily_limit_usd"], (int, float))
+            assert body["global_daily_limit_usd"] > 0.0
+    finally:
+        monkeypatch.undo()
+        reset_settings()
+
+    today = [date(2026, 12, 20)]
+    rolling_tracker = BudgetTracker(
+        max_request_budget_usd=0.05,
+        tenant_daily_budget_usd=2.0,
+        daily_spend_cap_usd=5.0,
+        project_spend_hard_cap_usd=None,
+        date_fn=lambda: today[0],
+    )
+    for day_offset in range(6):
+        today[0] = date(2026, 12, 20) + timedelta(days=day_offset)
+        for tenant_id in ("acme", "globex", "initech", "soylent"):
+            for _ in range(40):
+                rolling_tracker.check_and_record(tenant_id, 0.03125)
+
+    today[0] = date(2026, 12, 26)
+    rolling_app, _, _, _ = _build_test_app(cost_usd=0.002, budget_tracker=rolling_tracker)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=rolling_app),
+        base_url="http://testserver",
+    ) as client:
+        chat_resp = await client.post(
+            "/chat",
+            headers={"X-Tenant-ID": "acme"},
+            json={"query": "What is Acme's refund window?", "session_id": "s-unbounded-budget"},
+        )
+        assert chat_resp.status_code == 200
+
+        budget_resp = await client.get("/budgets", headers={"X-Tenant-ID": "acme"})
+        assert budget_resp.status_code == 200
+        budget_body = budget_resp.json()
+        assert budget_body["tenant_id"] == "acme"
+        assert "project_hard_cap_usd" in budget_body
+        assert budget_body["project_hard_cap_usd"] is None
+        assert isinstance(budget_body["project_total_usd"], (int, float))
+        assert budget_body["project_total_usd"] == pytest.approx(30.002)
+        assert isinstance(budget_body["tenant_daily_limit_usd"], (int, float))
+        assert budget_body["tenant_daily_limit_usd"] == pytest.approx(2.0)
+        assert isinstance(budget_body["global_daily_limit_usd"], (int, float))
+        assert budget_body["global_daily_limit_usd"] == pytest.approx(5.0)
+
+    capped_tracker = BudgetTracker(
+        max_request_budget_usd=0.05,
+        tenant_daily_budget_usd=2.0,
+        daily_spend_cap_usd=5.0,
+        project_spend_hard_cap_usd=25.0,
+    )
+    capped_app, _, _, _ = _build_test_app(cost_usd=0.002, budget_tracker=capped_tracker)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=capped_app),
+        base_url="http://testserver",
+    ) as client:
+        capped_resp = await client.get("/budgets", headers={"X-Tenant-ID": "acme"})
+        assert capped_resp.status_code == 200
+        capped_body = capped_resp.json()
+        assert capped_body["project_hard_cap_usd"] == pytest.approx(25.0)

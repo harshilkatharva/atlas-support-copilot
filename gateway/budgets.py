@@ -195,7 +195,7 @@ class BudgetStatus(BaseModel):
     project_total_usd: float
     tenant_daily_limit_usd: float
     global_daily_limit_usd: float
-    project_hard_cap_usd: float
+    project_hard_cap_usd: float | None = None
 
 
 class BudgetTracker:
@@ -225,10 +225,13 @@ class BudgetTracker:
         self.daily_spend_cap_usd = float(
             daily_spend_cap_usd if daily_spend_cap_usd is not None else settings.daily_spend_cap_usd
         )
-        self.project_spend_hard_cap_usd = float(
+        raw_project_cap = (
             project_spend_hard_cap_usd
             if project_spend_hard_cap_usd is not None
             else settings.project_spend_hard_cap_usd
+        )
+        self.project_spend_hard_cap_usd: float | None = (
+            float(raw_project_cap) if raw_project_cap is not None else None
         )
         self._date_fn: Callable[[], date] = date_fn or (lambda: datetime.now(UTC).date())
         self.store = store
@@ -284,7 +287,10 @@ class BudgetTracker:
                 limit=self.daily_spend_cap_usd,
             )
 
-        if self._project_total + cost_usd > self.project_spend_hard_cap_usd + _EPS:
+        if (
+            self.project_spend_hard_cap_usd is not None
+            and self._project_total + cost_usd > self.project_spend_hard_cap_usd + _EPS
+        ):
             self._raise_exceeded(
                 clean_tenant,
                 scope="project_cap",
@@ -359,7 +365,8 @@ class BudgetTracker:
                         limit=self.daily_spend_cap_usd,
                     )
                 if (
-                    self._project_total > 0.0
+                    self.project_spend_hard_cap_usd is not None
+                    and self._project_total > 0.0
                     and self._project_total >= self.project_spend_hard_cap_usd - _EPS
                 ):
                     self._raise_exceeded(

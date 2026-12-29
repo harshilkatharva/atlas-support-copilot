@@ -161,9 +161,7 @@ def build_turn_persistence_kwargs(
     if supports_kwarg(add_turn_fn, "user_metadata") and user_pinned and pin_reason:
         kwargs["user_metadata"] = {"pin_reason": pin_reason}
     if supports_kwarg(add_turn_fn, "assistant_metadata") and citations:
-        kwargs["assistant_metadata"] = {
-            "citations": [c.model_dump(mode="json") for c in citations]
-        }
+        kwargs["assistant_metadata"] = {"citations": [c.model_dump(mode="json") for c in citations]}
     return kwargs
 
 

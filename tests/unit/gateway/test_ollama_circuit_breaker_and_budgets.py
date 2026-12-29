@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-from core.config import get_settings, reset_settings
+from core.config import Settings, get_settings, reset_settings
 from gateway.budgets import BudgetStatus, BudgetTracker
 from gateway.circuit_breaker import CircuitBreaker
 from gateway.exceptions import AtlasError, BudgetExceededError, LLMValidationError
@@ -570,3 +570,245 @@ async def test_trace_store_tenant_isolation_and_jsonl_export(tmp_path: Path) -> 
     assert len(lines) == 2
     parsed = [json.loads(line) for line in lines]
     assert {item["request_id"] for item in parsed} == {"req-acme-1", "req-acme-2"}
+
+
+def _settings_no_env(**kwargs: Any) -> Settings:
+    """Instantiate Settings without loading the workspace .env file."""
+    init_kwargs: dict[str, Any] = {"_env_file": None, **kwargs}
+    return Settings(**init_kwargs)
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    ["", "   ", "\t", "none", "None", "NONE", "null", "NULL"],
+)
+def test_settings_project_spend_hard_cap_blank_and_null_strings_parse_to_none(
+    raw_value: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blank, whitespace, 'none', and 'null' strings for PROJECT_SPEND_HARD_CAP_USD parse to None."""
+    monkeypatch.setenv("PROJECT_SPEND_HARD_CAP_USD", raw_value)
+    settings = _settings_no_env()
+    assert settings.project_spend_hard_cap_usd is None
+
+
+def test_settings_project_spend_hard_cap_defaults_and_valid_numeric_strings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Settings defaults project_spend_hard_cap_usd to None while keeping rolling caps active."""
+    for env_key in (
+        "PROJECT_SPEND_HARD_CAP_USD",
+        "MAX_REQUEST_BUDGET_USD",
+        "TENANT_DAILY_BUDGET_USD",
+        "DAILY_SPEND_CAP_USD",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    default_settings = _settings_no_env()
+    assert default_settings.project_spend_hard_cap_usd is None
+    assert default_settings.max_request_budget_usd == pytest.approx(0.05)
+    assert default_settings.tenant_daily_budget_usd == pytest.approx(2.0)
+    assert default_settings.daily_spend_cap_usd == pytest.approx(5.0)
+
+    for raw_num, expected in (("25.00", 25.0), (" 25.00 ", 25.0), ("0.5", 0.5), ("100", 100.0)):
+        monkeypatch.setenv("PROJECT_SPEND_HARD_CAP_USD", raw_num)
+        configured = _settings_no_env()
+        assert isinstance(configured.project_spend_hard_cap_usd, float)
+        assert configured.project_spend_hard_cap_usd == pytest.approx(expected)
+
+    explicit = _settings_no_env(project_spend_hard_cap_usd=25.0)
+    assert explicit.project_spend_hard_cap_usd == pytest.approx(25.0)
+
+
+@pytest.mark.parametrize(
+    "bad_env_value",
+    [
+        "-5",
+        "-0.01",
+        "true",
+        "false",
+        "True",
+        "False",
+        "abc",
+        "$25.00",
+        "nan",
+        "NaN",
+        "inf",
+        "-inf",
+        "Infinity",
+    ],
+)
+def test_settings_project_spend_hard_cap_rejects_invalid_env_strings(
+    bad_env_value: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invalid PROJECT_SPEND_HARD_CAP_USD env strings raise ValidationError."""
+    monkeypatch.setenv("PROJECT_SPEND_HARD_CAP_USD", bad_env_value)
+    with pytest.raises((ValidationError, ValueError)):
+        _settings_no_env()
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [-5.0, -0.01, True, False, "not-numeric", float("nan"), float("inf"), float("-inf")],
+)
+def test_settings_project_spend_hard_cap_rejects_invalid_python_values(
+    bad_value: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invalid Python values (negative, bool, non-numeric, non-finite) raise ValidationError."""
+    monkeypatch.delenv("PROJECT_SPEND_HARD_CAP_USD", raising=False)
+    with pytest.raises((ValidationError, ValueError)):
+        _settings_no_env(project_spend_hard_cap_usd=bad_value)
+
+
+def test_budget_tracker_defaults_to_unbounded_project_cap_from_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default BudgetTracker() uses None project hard cap when PROJECT_SPEND_HARD_CAP_USD is unset."""
+    monkeypatch.delenv("PROJECT_SPEND_HARD_CAP_USD", raising=False)
+    reset_settings()
+    try:
+        clean_settings = _settings_no_env()
+        assert clean_settings.project_spend_hard_cap_usd is None
+        monkeypatch.setattr("core.config.get_settings", lambda: clean_settings)
+        monkeypatch.setattr("gateway.budgets.get_settings", lambda: clean_settings, raising=False)
+
+        tracker = BudgetTracker()
+        assert tracker.project_spend_hard_cap_usd is None
+
+        status = tracker.get_status("acme")
+        assert status.project_hard_cap_usd is None
+        assert status.tenant_daily_limit_usd > 0.0
+        assert status.global_daily_limit_usd > 0.0
+
+        monkeypatch.setenv("PROJECT_SPEND_HARD_CAP_USD", "25.00")
+        capped_settings = _settings_no_env()
+        monkeypatch.setattr("core.config.get_settings", lambda: capped_settings)
+        monkeypatch.setattr("gateway.budgets.get_settings", lambda: capped_settings, raising=False)
+
+        capped_tracker = BudgetTracker()
+        assert capped_tracker.project_spend_hard_cap_usd == pytest.approx(25.0)
+        assert capped_tracker.get_status("acme").project_hard_cap_usd == pytest.approx(25.0)
+    finally:
+        monkeypatch.undo()
+        reset_settings()
+
+
+def test_budget_tracker_unbounded_project_cap_allows_cross_day_spend_past_25_while_enforcing_rolling_caps() -> (
+    None
+):
+    """With project_spend_hard_cap_usd=None, cumulative spend past $25 succeeds across days while daily/request caps hold."""
+    today = [date(2026, 12, 20)]
+    tracker = BudgetTracker(
+        max_request_budget_usd=2.50,
+        tenant_daily_budget_usd=3.00,
+        daily_spend_cap_usd=4.00,
+        project_spend_hard_cap_usd=None,
+        date_fn=lambda: today[0],
+    )
+
+    for day_offset in range(8):
+        today[0] = date(2026, 12, 20) + timedelta(days=day_offset)
+
+        # Pre-flight remains permitted after rollover even once cumulative spend passes $25.
+        tracker.check_request_budget("acme", estimated_usd=0.0)
+
+        with pytest.raises(BudgetExceededError) as req_exc:
+            tracker.check_request_budget("acme", estimated_usd=2.51)
+        assert req_exc.value.scope == "request"
+
+        tracker.check_and_record("acme", 2.50)
+        with pytest.raises(BudgetExceededError) as tenant_exc:
+            tracker.check_and_record("acme", 0.51)
+        assert tenant_exc.value.scope == "tenant_daily"
+
+        tracker.check_and_record("globex", 1.50)
+        with pytest.raises(BudgetExceededError) as global_exc:
+            tracker.check_request_budget("initech", estimated_usd=0.0)
+        assert global_exc.value.scope == "global_daily"
+
+    end_status = tracker.get_status("acme")
+    assert end_status.project_hard_cap_usd is None
+    assert end_status.project_total_usd == pytest.approx(32.00)
+
+    # Next-day rollover resets daily counters and continues allowing requests above $25 cumulative.
+    today[0] = date(2026, 12, 28)
+    tracker.check_request_budget("acme", estimated_usd=0.0)
+    rollover_status = tracker.get_status("acme")
+    assert rollover_status.tenant_daily_usd == 0.0
+    assert rollover_status.global_daily_usd == 0.0
+    assert rollover_status.project_total_usd == pytest.approx(32.00)
+    assert rollover_status.project_hard_cap_usd is None
+
+    tracker.check_and_record("acme", 1.00)
+    assert tracker.get_status("acme").project_total_usd == pytest.approx(33.00)
+
+
+async def test_budget_tracker_async_store_hydration_preserves_none_project_cap_past_25() -> None:
+    """sync_from_store and check_and_record_async permit spend past $25 when project_spend_hard_cap_usd is None."""
+    today = [date(2026, 12, 20)]
+    store: Any = _InMemoryBudgetStore()
+    tracker = BudgetTracker(
+        max_request_budget_usd=5.00,
+        tenant_daily_budget_usd=5.00,
+        daily_spend_cap_usd=5.00,
+        project_spend_hard_cap_usd=None,
+        date_fn=lambda: today[0],
+        store=store,
+    )
+
+    for day_offset in range(7):
+        today[0] = date(2026, 12, 20) + timedelta(days=day_offset)
+        await tracker.check_and_record_async("acme", 4.00)
+
+    today[0] = date(2026, 12, 27)
+    hydrated = BudgetTracker(
+        max_request_budget_usd=5.00,
+        tenant_daily_budget_usd=5.00,
+        daily_spend_cap_usd=5.00,
+        project_spend_hard_cap_usd=None,
+        date_fn=lambda: today[0],
+        store=store,
+    )
+    await hydrated.sync_from_store()
+
+    status = hydrated.get_status("acme")
+    assert status.project_hard_cap_usd is None
+    assert status.project_total_usd == pytest.approx(28.00)
+
+    hydrated.check_request_budget("acme", estimated_usd=0.0)
+    await hydrated.check_and_record_async("acme", 1.00)
+    assert hydrated.get_status("acme").project_total_usd == pytest.approx(29.00)
+
+
+def test_budget_tracker_explicit_25_hard_cap_enforces_project_cap_across_days() -> None:
+    """Opting into project_spend_hard_cap_usd=25.0 still blocks requests once cumulative spend hits $25 across days."""
+    today = [date(2026, 12, 20)]
+    tracker = BudgetTracker(
+        max_request_budget_usd=5.00,
+        tenant_daily_budget_usd=5.00,
+        daily_spend_cap_usd=5.00,
+        project_spend_hard_cap_usd=25.0,
+        date_fn=lambda: today[0],
+    )
+
+    for day_offset in range(5):
+        today[0] = date(2026, 12, 20) + timedelta(days=day_offset)
+        tracker.check_and_record("acme", 5.00)
+
+    # Even after daily rollover, cumulative $25.00 trips project_cap for all tenants.
+    today[0] = date(2026, 12, 25)
+    status = tracker.get_status("acme")
+    assert status.tenant_daily_usd == 0.0
+    assert status.global_daily_usd == 0.0
+    assert status.project_total_usd == pytest.approx(25.00)
+    assert status.project_hard_cap_usd == pytest.approx(25.00)
+
+    with pytest.raises(BudgetExceededError) as pre_exc:
+        tracker.check_request_budget("acme", estimated_usd=0.0)
+    assert pre_exc.value.scope == "project_cap"
+
+    with pytest.raises(BudgetExceededError) as rec_exc:
+        tracker.check_and_record("globex", 0.01)
+    assert rec_exc.value.scope == "project_cap"

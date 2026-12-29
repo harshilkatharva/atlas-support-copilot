@@ -118,7 +118,7 @@ _(Separate flows, diagram slots, and concise step descriptions live in [docs/flo
 - **Lightweight Default Models:** `gemini-3.5-flash-lite` (`CHAT_MODEL`) and `gemini-3.1-flash-lite` (`JUDGE_MODEL`) configured via `.env`.
 - **Local Cross-Encoder Reranking:** Eliminates per-query rerank API token spend.
 - **Batching & Caching:** `ingest/` batches embeddings; `gateway/` caches repeated query embeddings and deterministic lookups (`TTL` configurable).
-- **Hard Caps:** `MAX_AGENT_STEPS=6`, `MAX_TOKENS_PER_REQUEST=12000`, `MAX_REQUEST_BUDGET_USD=0.05`, and `DAILY_SPEND_CAP_USD=5.00` keep total project build + eval spend well below the **$25.00 USD** ceiling.
+- **Hard Caps:** `MAX_AGENT_STEPS=6`, `MAX_TOKENS_PER_REQUEST=12000`, `MAX_REQUEST_BUDGET_USD=0.05`, `TENANT_DAILY_BUDGET_USD=2.00`, and `DAILY_SPEND_CAP_USD=5.00` guard rolling production traffic with `PROJECT_SPEND_HARD_CAP_USD` unset (`None`) by default so live tenants are never locked out across days, while dev/eval runs can opt into a cumulative hard ceiling (e.g. `25.00` USD in `eval/runner.py`).
 
 ### 5.2 Projected Monthly Cost Model (100,000 Requests/Month — Modeling Assumption)
 

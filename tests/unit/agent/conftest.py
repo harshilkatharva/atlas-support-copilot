@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
@@ -85,6 +86,7 @@ class InMemoryRetrievalStore:
         self._delay_seconds = delay_seconds
         self.dimensions = dimensions
         self.queries: list[str] = []
+        self.search_windows: list[tuple[float, float]] = []
 
     async def initialize_schema(self) -> None:
         return None
@@ -109,10 +111,14 @@ class InMemoryRetrievalStore:
         doc_type: str | None = None,
     ) -> list[RetrievalResult]:
         del query_vector, include_superseded, doc_type
-        logging.getLogger("atlas.test.agent").info("test_retrieval_executed")
-        if self._delay_seconds > 0:
-            await asyncio.sleep(self._delay_seconds)
-        return [c for c in self._chunks if c.tenant_id == tenant_id][:top_k]
+        start = time.perf_counter()
+        try:
+            logging.getLogger("atlas.test.agent").info("test_retrieval_executed")
+            if self._delay_seconds > 0:
+                await asyncio.sleep(self._delay_seconds)
+            return [c for c in self._chunks if c.tenant_id == tenant_id][:top_k]
+        finally:
+            self.search_windows.append((start, time.perf_counter()))
 
     async def search_keyword(
         self,
@@ -135,11 +141,18 @@ class CountingASGITransport(httpx.AsyncBaseTransport):
         self._inner = inner
         self._ticket_delay_seconds = ticket_delay_seconds
         self.requests: list[tuple[str, str]] = []
+        self.ticket_windows: list[tuple[float, float]] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.requests.append((request.method, request.url.path))
-        if self._ticket_delay_seconds > 0 and request.url.path.startswith("/tickets/"):
-            await asyncio.sleep(self._ticket_delay_seconds)
+        if request.url.path.startswith("/tickets/"):
+            start = time.perf_counter()
+            try:
+                if self._ticket_delay_seconds > 0:
+                    await asyncio.sleep(self._ticket_delay_seconds)
+                return await self._inner.handle_async_request(request)
+            finally:
+                self.ticket_windows.append((start, time.perf_counter()))
         return await self._inner.handle_async_request(request)
 
 

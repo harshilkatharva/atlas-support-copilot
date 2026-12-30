@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any
 
 import pytest
@@ -162,14 +161,12 @@ async def test_full_loop_parallel_auto_hydration_refine_and_approval_gate() -> N
             )
         ],
     )
-    retrieval, _ = make_retrieval_service([make_sample_chunk()], delay_seconds=0.10)
+    retrieval, ret_store = make_retrieval_service([make_sample_chunk()], delay_seconds=0.10)
     mcp_client, counting = make_mcp_client(ticket_delay_seconds=0.10)
 
-    start = time.perf_counter()
     res = await AgentRuntime(
         retrieval_service=retrieval, mcp_client=mcp_client, llm_service=llm
     ).run(request_id="req-ref", tenant_id="acme", session_id="ref-s", query="Refund TKT-1001")
-    elapsed = time.perf_counter() - start
 
     assert res.status == "awaiting_approval"
     assert isinstance(res.pending_action, PendingApprovalAction)
@@ -179,7 +176,10 @@ async def test_full_loop_parallel_auto_hydration_refine_and_approval_gate() -> N
     assert all(path != "/refunds/draft" for _, path in counting.requests)
     assert any(isinstance(t, AgentStepTrace) and t.state == "REFINE" for t in res.traces)
     assert any(t.state == "APPROVAL_GATE" for t in res.traces)
-    assert elapsed < 0.27
+    assert ret_store.search_windows and counting.ticket_windows
+    kb_start, kb_end = ret_store.search_windows[0]
+    tkt_start, tkt_end = counting.ticket_windows[0]
+    assert max(kb_start, tkt_start) < min(kb_end, tkt_end)
 
 
 async def test_full_loop_upfront_clarification_and_refine_ask_user() -> None:

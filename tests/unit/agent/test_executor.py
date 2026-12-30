@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import time
-
 from agent import StepExecutor as ExportedStepExecutor
 from agent.executor import StepExecutor
 from agent.models import AgentState, PendingApprovalAction, PlanStep
@@ -153,7 +151,7 @@ async def test_execute_tool_call_validates_dedups_gates_and_handles_errors() -> 
 
 async def test_execute_batch_runs_concurrently_and_returns_unique_linked_orders() -> None:
     """execute_batch runs parallel read steps via asyncio.gather and deduplicates linked order_ids."""
-    retrieval, _ = make_retrieval_service([make_sample_chunk()], delay_seconds=0.10)
+    retrieval, store = make_retrieval_service([make_sample_chunk()], delay_seconds=0.10)
     mcp_client, counting = make_mcp_client(ticket_delay_seconds=0.10)
     executor = StepExecutor(retrieval_service=retrieval, mcp_client=mcp_client)
     state = _make_state("acme")
@@ -168,11 +166,12 @@ async def test_execute_batch_runs_concurrently_and_returns_unique_linked_orders(
         ),
     ]
 
-    start = time.perf_counter()
     linked_orders = await executor.execute_batch(state, batch)
-    elapsed = time.perf_counter() - start
 
-    assert elapsed < 0.17
+    assert store.search_windows and counting.ticket_windows
+    kb_start, kb_end = store.search_windows[0]
+    tkt_start, tkt_end = counting.ticket_windows[0]
+    assert max(kb_start, tkt_start) < min(kb_end, tkt_end)
     assert linked_orders == ["ORD-1042"]
     assert state.step_count == 2
     assert ("GET", "/tickets/TKT-1001") in counting.requests

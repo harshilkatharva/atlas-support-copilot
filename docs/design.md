@@ -82,7 +82,7 @@ _(Separate flows, diagram slots, and concise step descriptions live in [docs/flo
    - `POST /chat`: `{ "tenant_id", "session_id", "query", "mode": "rag"|"agent", "stream": false }` -> JSON or SSE (`token`, `plan`, `tool_call`, `approval_required`, `done`, `error`; resolved `citations` with `chunk_id` are returned inside the final `done` payload rather than separate `citation` events).
    - `GET /approvals`: `?session_id=...` -> `{ "tenant_id", "approvals": [...] }`
    - `POST /approvals/{approval_id}/decision`: `{ "tenant_id", "decision": "approve"|"reject", "reviewer_id", "description" }` -> `{ "approval_id", "tenant_id", "session_id", "status", "decision", "reviewer_id", "description", "draft_id", "tool_output", "decided_at" }` (also persisted as `pinned=True` into `session_id` history).
-   - `GET /traces` & `GET /budgets`: tenant-scoped execution trace records and daily/cumulative USD spend status.
+   - `GET /traces` & `GET /budgets`: tenant-scoped execution trace records and per-tenant daily USD budget status (`tenant_id`, `tenant_daily_usd`, `tenant_daily_limit_usd`, omitting platform-wide totals).
 2. **Starter Knowledge Base (`kb/<tenant>/*.md|pdf`):**
    - ~60 docs across `acme`, `globex`, `initech`, `soylent` covering `refund_policy`, `sla_terms`, `runbook`, `faq`, `release_notes`.
    - Intentional traps: superseded `v1.0` policies vs active `v2.0` policies, overlapping docs, messy multi-column/header-footer PDFs, embedded prompt-injection document, and unanswerable topics.

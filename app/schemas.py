@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from memory.models import MemoryMessage
 
@@ -143,6 +143,16 @@ class SessionHistoryResponse(BaseModel):
         return self.compacted_count
 
 
+class TenantBudgetResponse(BaseModel):
+    """Strict tenant-scoped daily budget status returned by GET /budgets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str
+    tenant_daily_usd: float
+    tenant_daily_limit_usd: float
+
+
 __all__ = [
     "ChatRequest",
     "ChatResponse",
@@ -152,4 +162,5 @@ __all__ = [
     "IngestResponse",
     "ReadyResponse",
     "SessionHistoryResponse",
+    "TenantBudgetResponse",
 ]

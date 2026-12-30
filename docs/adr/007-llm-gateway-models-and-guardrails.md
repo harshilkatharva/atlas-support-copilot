@@ -71,3 +71,7 @@ Atlas requires that **no component talks to model providers except `gateway/`**,
 - **Amendment Date:** 2026-12-29
 - **Unbounded Lifetime Production Runtime:** `Settings.project_spend_hard_cap_usd` (`PROJECT_SPEND_HARD_CAP_USD`) now defaults to `None` (disabled in `.env.example` and `docker-compose.yml`), and `BudgetStatus.project_hard_cap_usd` is `float | None = None`. Production traffic remains guarded by rolling caps (`MAX_REQUEST_BUDGET_USD=0.05`, `TENANT_DAILY_BUDGET_USD=2.00`, `DAILY_SPEND_CAP_USD=5.00`) without permanently halting service across calendar days once cumulative spend passes `$25`.
 - **Optional Dev / Evaluation Safety Ceiling:** Callers or environments that want an explicit lifetime stop-loss (such as automated evaluation runs in `eval/runner.py` passing `project_spend_hard_cap_usd=25.0` or dev runs setting `PROJECT_SPEND_HARD_CAP_USD=25.00`) retain full `project_cap` enforcement.
+
+## Update / Amendment (Strict Tenant-Only `GET /budgets` Response Projection)
+- **Amendment Date:** 2026-12-30
+- **Zero Cross-Tenant Spend Exposure:** While internal `BudgetTracker.get_status()` (`BudgetStatus`) retains `global_daily_*` and `project_*` fields for backend safety enforcement, HTTP `GET /budgets` projects the snapshot through `TenantBudgetResponse` (`app/schemas.py`), returning **only** `tenant_id`, `tenant_daily_usd`, and `tenant_daily_limit_usd` so callers cannot inspect platform totals or other tenants' spend.

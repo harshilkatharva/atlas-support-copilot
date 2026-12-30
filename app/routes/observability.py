@@ -11,6 +11,7 @@ from gateway.traces import TraceStoreProtocol
 
 from ..auth import TenantContext, resolve_tenant_context
 from ..dependencies import ensure_initialized
+from ..schemas import TenantBudgetResponse
 
 router = APIRouter()
 
@@ -33,13 +34,13 @@ async def list_tenant_traces(
     }
 
 
-@router.get("/budgets")
+@router.get("/budgets", response_model=TenantBudgetResponse)
 async def get_tenant_budget_status(
     request: Request,
     ctx: Annotated[TenantContext, Depends(resolve_tenant_context)],
     _: Annotated[None, Depends(ensure_initialized)],
-) -> dict[str, Any]:
-    """Return daily and cumulative USD budget consumption for the authenticated tenant."""
+) -> TenantBudgetResponse:
+    """Return strictly tenant-scoped daily USD budget consumption and limit."""
     budget_tracker: BudgetTracker | None = getattr(request.app.state, "budget_tracker", None)
     if budget_tracker is None:
         raise HTTPException(
@@ -48,4 +49,9 @@ async def get_tenant_budget_status(
         )
     if getattr(budget_tracker, "store", None) is not None:
         await budget_tracker.sync_from_store()
-    return budget_tracker.get_status(ctx.tenant_id).model_dump(mode="json")
+    snapshot = budget_tracker.get_status(ctx.tenant_id)
+    return TenantBudgetResponse(
+        tenant_id=snapshot.tenant_id,
+        tenant_daily_usd=snapshot.tenant_daily_usd,
+        tenant_daily_limit_usd=snapshot.tenant_daily_limit_usd,
+    )

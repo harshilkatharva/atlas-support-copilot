@@ -76,6 +76,24 @@ exclude = [".venv", "kb", "build", "dist"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 ignore = ["E501"]
 
+[tool.ruff.lint.isort]
+known-first-party = [
+    "agent",
+    "app",
+    "core",
+    "eval",
+    "gateway",
+    "guardrails",
+    "ingest",
+    "mcp_server",
+    "memory",
+    "mock_api",
+    "prompts",
+    "rag",
+    "retrieval",
+    "tests",
+]
+
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"

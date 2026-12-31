@@ -15,7 +15,7 @@ from core.config import get_settings
 from gateway.exceptions import LLMProviderError, LLMValidationError
 from gateway.pricing import PricingCalculator
 
-from .models import ChatMessage, LLMResponse, LLMUsage
+from .models import ChatMessage, LLMResponse, LLMUsage, format_chat_message_content
 
 
 def _build_contents_and_system(
@@ -36,7 +36,7 @@ def _build_contents_and_system(
         contents.append(
             types.Content(
                 role=gemini_role,
-                parts=[types.Part.from_text(text=msg.content)],
+                parts=[types.Part.from_text(text=format_chat_message_content(msg))],
             )
         )
 

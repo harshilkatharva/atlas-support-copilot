@@ -14,7 +14,7 @@ from core.config import get_settings
 from gateway.exceptions import LLMProviderError, LLMValidationError
 from gateway.pricing import PricingCalculator
 
-from .models import ChatMessage, LLMResponse, LLMUsage
+from .models import ChatMessage, LLMResponse, LLMUsage, format_chat_message_content
 
 _RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -72,7 +72,7 @@ class OllamaLLMProvider:
     ) -> tuple[str, dict[str, Any]]:
         target_model = str(model or self.model)
         serialized_msgs: list[dict[str, str]] = [
-            {"role": m.role, "content": m.content} for m in messages
+            {"role": m.role, "content": format_chat_message_content(m)} for m in messages
         ]
         if response_schema is not None:
             schema_json = json.dumps(response_schema.model_json_schema())

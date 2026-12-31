@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Any
 
-from agent.models import ExecutionPlan
+from agent.models import ExecutionPlan, build_chat_messages_with_history
 from gateway.exceptions import ToolValidationError
-from gateway.llm.models import ChatMessage, LLMUsage
+from gateway.llm.models import LLMUsage
 from gateway.observability import ObservabilityEvent, get_logger, safe_log
 from mcp_server.client import MCPToolSpec
+from memory.models import MemoryMessage
 from prompts.manager import PromptTemplateManager
 
 _logger = get_logger("atlas.agent.planner")
@@ -57,6 +59,7 @@ class AgentPlanner:
         query: str,
         available_tools: list[MCPToolSpec],
         session_summary: str = "",
+        session_messages: Sequence[MemoryMessage] | None = None,
     ) -> tuple[ExecutionPlan, LLMUsage]:
         """Generate an ExecutionPlan via the LLM gateway and log it before execution."""
         sys_prompt, user_prompt = self.prompt_manager.render_agent_planner_prompts(
@@ -65,10 +68,7 @@ class AgentPlanner:
             available_tools=available_tools,
             session_summary=session_summary,
         )
-        messages = [
-            ChatMessage(role="system", content=sys_prompt),
-            ChatMessage(role="user", content=user_prompt),
-        ]
+        messages = build_chat_messages_with_history(sys_prompt, user_prompt, session_messages)
         response = await self.llm_service.complete(
             messages,
             response_schema=ExecutionPlan,

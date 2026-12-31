@@ -15,6 +15,7 @@ from gateway.llm.manager import LLMProviderManager
 from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
 from gateway.observability import ObservabilityEvent
 from mcp_server.client import MCPToolSpec
+from memory.models import MemoryMessage
 from tests.unit.agent.conftest import DummyLLMProvider
 
 
@@ -161,3 +162,42 @@ async def test_planner_rejects_missing_or_unavailable_tool_names(
             query="Run tool",
             available_tools=_sample_tools(),
         )
+
+
+async def test_planner_propagates_uncompacted_user_and_assistant_messages() -> None:
+    """AgentPlanner sends uncompacted user/assistant turns in order and filters system/tool roles."""
+    plan = ExecutionPlan(
+        intent="tool_lookup",
+        steps=[
+            PlanStep(
+                step_id=1,
+                action="call_mcp_tool",
+                tool_name="get_order_status",
+                tool_args={"tenant_id": "acme", "order_id": "ORD-3002"},
+            ),
+            PlanStep(step_id=2, action="synthesize"),
+        ],
+    )
+    llm = _StubPlannerLLM(plan)
+    planner = AgentPlanner(llm_service=llm)
+
+    await planner.create_plan(
+        request_id="req-p-hist",
+        tenant_id="acme",
+        query="today is 2026-12-07",
+        available_tools=_sample_tools(),
+        session_summary="",
+        session_messages=[
+            MemoryMessage(role="user", content="Check ORD-3002"),
+            MemoryMessage(role="assistant", content="ORD-3002 is $199"),
+            MemoryMessage(role="system", content="skip"),
+            MemoryMessage(role="tool", content="skip"),
+        ],
+    )
+
+    msgs: list[ChatMessage] = llm.calls[0]["messages"]
+    assert [m.role for m in msgs] == ["system", "user", "assistant", "user"]
+    assert msgs[1].content == "Check ORD-3002"
+    assert msgs[2].content == "ORD-3002 is $199"
+    assert "today is 2026-12-07" in msgs[3].content
+    assert all("skip" not in m.content for m in msgs)

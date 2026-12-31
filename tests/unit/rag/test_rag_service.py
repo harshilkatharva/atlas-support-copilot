@@ -17,7 +17,7 @@ from memory.in_memory_store import InMemorySessionStore
 from memory.manager import SessionMemoryManager
 from rag.models import GroundedAnswerOutput
 from rag.service import RAGChatService
-from retrieval.models import DocumentChunk, RetrievalResult
+from retrieval.models import DocumentChunk, RetrievalQuery, RetrievalResponse, RetrievalResult
 from retrieval.protocol import VectorStoreAdapter
 from retrieval.service import RetrievalService
 
@@ -1020,3 +1020,196 @@ async def test_rag_service_abstained_and_empty_turns_keep_metadata_citations_emp
     insuff_stream_state = await memory.get_context("acme", "abs-insuff-stream")
     insuff_stream_asst = next(m for m in insuff_stream_state.messages if m.role == "assistant")
     assert not insuff_stream_asst.metadata.get("citations")
+
+
+class _DirectScoreRetrievalService(RetrievalService):
+    """RetrievalService returning pre-scored RetrievalResults verbatim (preserving negative/low reranker scores)."""
+
+    def __init__(self, results_by_tenant: dict[str, list[RetrievalResult]]) -> None:
+        embedder: Any = _NoopEmbeddingService()
+        super().__init__(
+            store=_InMemoryRetrievalStore(results_by_tenant),
+            embedding_service=embedder,
+            reranker=None,
+            enable_reranking=False,
+        )
+        self._direct_results = results_by_tenant
+
+    async def search(self, query: RetrievalQuery) -> RetrievalResponse:
+        hits = list(self._direct_results.get(query.tenant_id, []))[: query.top_k]
+        return RetrievalResponse(
+            tenant_id=query.tenant_id,
+            query=query.query,
+            results=hits,
+            degraded_to_sparse=False,
+            reranked=True,
+        )
+
+
+async def test_rag_service_filters_negative_score_and_unused_fallback_citations() -> None:
+    """Negative-score and unused-chunk fallback citations are filtered while grounded/explicit citations stay."""
+    memory = SessionMemoryManager(store=InMemorySessionStore())
+
+    # (a) Negative-score chunks (-2.63, -8.70) with cited_chunk_ids=[] -> citations=[] in answer() & stream_answer().
+    neg_chunks = [
+        RetrievalResult(
+            chunk_id="acme-neg-1",
+            doc_id="acme-doc-neg-1",
+            tenant_id="acme",
+            section="Sec 1",
+            version="2.0",
+            effective_date="2026-06-01",
+            status="active",
+            content="Unrelated hardware diagnostics entry.",
+            score=-2.63,
+        ),
+        RetrievalResult(
+            chunk_id="acme-neg-2",
+            doc_id="acme-doc-neg-2",
+            tenant_id="acme",
+            section="Sec 2",
+            version="2.0",
+            effective_date="2026-06-01",
+            status="active",
+            content="Unrelated billing ledger note.",
+            score=-8.70,
+        ),
+    ]
+    neg_output = GroundedAnswerOutput(
+        answer="Hello! I can assist with Acme support policies.",
+        sufficient_context=True,
+        cited_chunk_ids=[],
+    )
+    neg_llm = _StubLLMService(
+        LLMResponse(
+            content=neg_output.model_dump_json(),
+            model="gemini-3.5-flash-lite",
+            provider="google",
+            usage=LLMUsage(prompt_tokens=60, completion_tokens=15, total_tokens=75),
+            latency_ms=3.0,
+            parsed=neg_output,
+        ),
+        stream_tokens=[
+            "Hello! I can assist with Acme support policies.",
+            '\n<citations_json>{"cited_chunk_ids": []}</citations_json>',
+        ],
+    )
+    rag_neg = RAGChatService(
+        retrieval_service=_DirectScoreRetrievalService({"acme": neg_chunks}),
+        llm_service=neg_llm,
+        memory_manager=memory,
+    )
+
+    neg_ans = await rag_neg.answer(tenant_id="acme", session_id="neg-ans", query="Hi there")
+    assert neg_ans.citations == []
+
+    neg_done_events: list[dict[str, Any]] = []
+    async for item in rag_neg.stream_answer(
+        tenant_id="acme", session_id="neg-stream", query="Hi there"
+    ):
+        if isinstance(item, dict) and item.get("event") == "done":
+            neg_done_events.append(dict(item.get("data", {})))
+        elif isinstance(item, tuple) and item[0] == "done":
+            neg_done_events.append(dict(item[1]))
+    assert len(neg_done_events) == 1
+    assert neg_done_events[0]["citations"] == []
+
+    # (b) Positive low-score (0.12) unrelated runbook with cited_chunk_ids=[] & conversational answer -> citations=[].
+    unrelated_chunk = RetrievalResult(
+        chunk_id="initech-rb-c1",
+        doc_id="initech-rb-billing",
+        tenant_id="initech",
+        section="ACH Triage",
+        version="1.0",
+        effective_date="2026-06-01",
+        status="active",
+        content="ACH settlement triage runbook",
+        score=0.12,
+    )
+    conv_output = GroundedAnswerOutput(
+        answer="Hello! How can I help you today?",
+        sufficient_context=True,
+        cited_chunk_ids=[],
+    )
+    conv_llm = _StubLLMService(
+        LLMResponse(
+            content=conv_output.model_dump_json(),
+            model="gemini-3.5-flash-lite",
+            provider="google",
+            usage=LLMUsage(prompt_tokens=50, completion_tokens=12, total_tokens=62),
+            latency_ms=2.0,
+            parsed=conv_output,
+        ),
+        stream_tokens=[
+            "Hello! How can I help you today?",
+            '\n<citations_json>{"cited_chunk_ids": []}</citations_json>',
+        ],
+    )
+    rag_conv = RAGChatService(
+        retrieval_service=_DirectScoreRetrievalService({"initech": [unrelated_chunk]}),
+        llm_service=conv_llm,
+        memory_manager=memory,
+    )
+
+    conv_ans = await rag_conv.answer(tenant_id="initech", session_id="conv-ans", query="Hello!")
+    assert conv_ans.citations == []
+
+    # (c) Explicit cited_chunk_ids=["acme-c1"] OR positive-score (0.92) chunk grounding the answer preserves citation.
+    grounded_chunk = RetrievalResult(
+        chunk_id="acme-c1",
+        doc_id="acme-refund-v2",
+        tenant_id="acme",
+        section="Eligibility",
+        version="2.0",
+        effective_date="2026-06-01",
+        status="active",
+        content="Active refund window is 14 calendar days and <= 100 compute hours.",
+        score=0.92,
+    )
+    explicit_output = GroundedAnswerOutput(
+        answer="Acme refunds apply within 14 calendar days.",
+        sufficient_context=True,
+        cited_chunk_ids=["acme-c1"],
+    )
+    rag_explicit = RAGChatService(
+        retrieval_service=_DirectScoreRetrievalService({"acme": [grounded_chunk]}),
+        llm_service=_StubLLMService(
+            LLMResponse(
+                content=explicit_output.model_dump_json(),
+                model="gemini-3.5-flash-lite",
+                provider="google",
+                usage=LLMUsage(prompt_tokens=60, completion_tokens=15, total_tokens=75),
+                latency_ms=2.0,
+                parsed=explicit_output,
+            )
+        ),
+        memory_manager=memory,
+    )
+    explicit_ans = await rag_explicit.answer(
+        tenant_id="acme", session_id="exp-ans", query="Refund window?"
+    )
+    assert [c.chunk_id for c in explicit_ans.citations] == ["acme-c1"]
+
+    fallback_grounded_output = GroundedAnswerOutput(
+        answer="Acme's active refund window is 14 calendar days and <= 100 compute hours.",
+        sufficient_context=True,
+        cited_chunk_ids=[],
+    )
+    rag_grounded_fb = RAGChatService(
+        retrieval_service=_DirectScoreRetrievalService({"acme": [grounded_chunk]}),
+        llm_service=_StubLLMService(
+            LLMResponse(
+                content=fallback_grounded_output.model_dump_json(),
+                model="gemini-3.5-flash-lite",
+                provider="google",
+                usage=LLMUsage(prompt_tokens=60, completion_tokens=15, total_tokens=75),
+                latency_ms=2.0,
+                parsed=fallback_grounded_output,
+            )
+        ),
+        memory_manager=memory,
+    )
+    grounded_fb_ans = await rag_grounded_fb.answer(
+        tenant_id="acme", session_id="fb-grounded-ans", query="What is the refund window?"
+    )
+    assert [c.chunk_id for c in grounded_fb_ans.citations] == ["acme-c1"]

@@ -7,7 +7,13 @@ import time
 from typing import Any
 
 from agent.guards import ExecutionBudgetGuard
-from agent.models import AgentState, AgentStepTrace, ReflectionTrace, ReflectionVerdict
+from agent.models import (
+    AgentState,
+    AgentStepTrace,
+    ReflectionTrace,
+    ReflectionVerdict,
+    build_chat_messages_with_history,
+)
 from agent.synthesizer import AnswerSynthesizer
 from app.schemas import Citation
 from core.config import get_settings
@@ -103,17 +109,11 @@ class EvidenceReflector:
                 session_summary=session_summary,
                 approval_pending_note=AnswerSynthesizer.build_approval_pending_note(state),
             )
-            messages: list[Any] = [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_prompt},
-            ]
-            # Use ChatMessage instances compatible with LLMProviderManager & test doubles.
-            from gateway.llm.models import ChatMessage
-
-            chat_messages = [
-                ChatMessage(role="system", content=messages[0]["content"]),
-                ChatMessage(role="user", content=messages[1]["content"]),
-            ]
+            chat_messages = build_chat_messages_with_history(
+                sys_prompt,
+                user_prompt,
+                session_state.messages if session_state is not None else None,
+            )
             try:
                 llm_resp = await self.llm_service.complete(
                     chat_messages,

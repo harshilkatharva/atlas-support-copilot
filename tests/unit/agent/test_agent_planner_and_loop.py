@@ -8,7 +8,13 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from agent import AgentPlanner, AgentRuntime, NextStepDecision
+from agent import (
+    AgentPlanner,
+    AgentRuntime,
+    EvidenceReflector,
+    NextStepDecision,
+    ReflectionVerdict,
+)
 from agent.models import (
     AgentRunResult,
     AgentStepTrace,
@@ -82,6 +88,9 @@ class _ScriptedLLMService(LLMProviderManager):
             usage = self._plan_usage
         elif response_schema is NextStepDecision:
             parsed = self._decisions.pop(0) if self._decisions else NextStepDecision(action="done")
+            usage = self._other_usage
+        elif response_schema is ReflectionVerdict:
+            parsed = ReflectionVerdict(passed=True)
             usage = self._other_usage
         else:
             parsed = self.cap_answer_output or self.answer_output
@@ -536,3 +545,162 @@ async def test_needs_clarification_plan_respects_token_cap() -> None:
     assert res.status == "cap_exceeded"
     assert res.cap_exceeded_reason == "tokens"
     assert all(t.state != "SYNTHESIZE" for t in res.traces)
+
+
+async def test_multi_turn_uncompacted_history_propagates_across_all_agent_stages() -> None:
+    """Turn 1 user/assistant messages propagate to ExecutionPlan, NextStepDecision, GroundedAnswerOutput, and ReflectionVerdict."""
+    memory = SessionMemoryManager(store=InMemorySessionStore(), max_messages=20)
+    await memory.add_turn(
+        "initech",
+        "s-follow",
+        user_query="Check refund for ORD-3002",
+        assistant_answer="ORD-3002 ($199) purchased 2026-11-27.",
+    )
+    ctx = await memory.get_context("initech", "s-follow")
+    assert ctx.summary == ""
+    assert ctx.compacted_count == 0
+
+    plan = ExecutionPlan(
+        intent="tool_lookup",
+        steps=[
+            PlanStep(
+                step_id=1,
+                action="call_mcp_tool",
+                tool_name="get_order_status",
+                tool_args={"tenant_id": "initech", "order_id": "ORD-3002"},
+            ),
+            PlanStep(step_id=2, action="synthesize"),
+        ],
+    )
+    llm = _ScriptedLLMService(
+        plan=plan,
+        answer_output=GroundedAnswerOutput(
+            answer="ORD-3002 is within the refund window as of 2026-12-07.",
+            sufficient_context=True,
+            cited_chunk_ids=[],
+        ),
+        next_step_decisions=[NextStepDecision(action="done")],
+    )
+    ret, _ = make_retrieval_service([make_sample_chunk(tenant_id="initech")])
+    mcp_client, _ = make_mcp_client()
+
+    res = await AgentRuntime(
+        retrieval_service=ret,
+        mcp_client=mcp_client,
+        llm_service=llm,
+        memory_manager=memory,
+        reflector=EvidenceReflector(llm_service=llm),
+    ).run(
+        request_id="req-follow",
+        tenant_id="initech",
+        session_id="s-follow",
+        query="today is 2026-12-07",
+    )
+
+    assert res.status == "completed"
+    for schema in (ExecutionPlan, NextStepDecision, GroundedAnswerOutput, ReflectionVerdict):
+        matching = [c for c in llm.calls if c["response_schema"] is schema]
+        assert matching, f"Expected at least one LLM call for {schema.__name__}"
+        msgs: list[ChatMessage] = matching[0]["messages"]
+        assert any(m.role == "user" and m.content == "Check refund for ORD-3002" for m in msgs), (
+            f"Missing Turn 1 user message in {schema.__name__}"
+        )
+        assert any(
+            m.role == "assistant" and m.content == "ORD-3002 ($199) purchased 2026-11-27."
+            for m in msgs
+        ), f"Missing Turn 1 assistant message in {schema.__name__}"
+
+
+async def test_status_only_query_never_escalates_while_explicit_refund_preserves_approval() -> None:
+    """Status-only lookup never triggers awaiting_approval; explicit refund draft request preserves it."""
+    ret, _ = make_retrieval_service([make_sample_chunk()])
+
+    # (a) Status-only query must never escalate to awaiting_approval or call /refunds/draft.
+    status_plan = ExecutionPlan(
+        intent="tool_lookup",
+        steps=[
+            PlanStep(
+                step_id=1,
+                action="call_mcp_tool",
+                tool_name="get_ticket",
+                tool_args={"tenant_id": "acme", "ticket_id": "TKT-1001"},
+            ),
+            PlanStep(step_id=2, action="synthesize"),
+        ],
+    )
+    mcp_status, counting_status = make_mcp_client()
+    llm_status = _ScriptedLLMService(
+        plan=status_plan,
+        next_step_decisions=[
+            NextStepDecision(
+                action="request_approval",
+                tool_name="draft_refund",
+                tool_args={
+                    "tenant_id": "acme",
+                    "order_id": "ORD-1042",
+                    "amount_usd": 299.0,
+                    "reason": "From ticket description",
+                },
+            )
+        ],
+    )
+    res_status = await AgentRuntime(
+        retrieval_service=ret,
+        mcp_client=mcp_status,
+        llm_service=llm_status,
+    ).run(
+        request_id="req-status-only",
+        tenant_id="acme",
+        session_id="s-status-only",
+        query="Check the status of ticket TKT-1001",
+    )
+
+    assert res_status.status != "awaiting_approval"
+    assert res_status.pending_action is None
+    assert all(path != "/refunds/draft" for _, path in counting_status.requests)
+
+    # (b) Explicit single-turn refund draft request preserves awaiting_approval + pending_action.
+    refund_plan = ExecutionPlan(
+        intent="refund_workflow",
+        steps=[
+            PlanStep(step_id=1, action="retrieve_kb", kb_query="refund window"),
+            PlanStep(
+                step_id=2,
+                action="call_mcp_tool",
+                tool_name="get_order_status",
+                tool_args={"tenant_id": "acme", "order_id": "ORD-1042"},
+            ),
+            PlanStep(step_id=3, action="synthesize"),
+        ],
+    )
+    mcp_refund, counting_refund = make_mcp_client()
+    llm_refund = _ScriptedLLMService(
+        plan=refund_plan,
+        next_step_decisions=[
+            NextStepDecision(
+                action="request_approval",
+                tool_name="draft_refund",
+                tool_args={
+                    "tenant_id": "acme",
+                    "order_id": "ORD-1042",
+                    "amount_usd": 299.0,
+                    "reason": "Customer requested refund draft if eligible",
+                },
+            )
+        ],
+    )
+    res_refund = await AgentRuntime(
+        retrieval_service=ret,
+        mcp_client=mcp_refund,
+        llm_service=llm_refund,
+    ).run(
+        request_id="req-explicit-refund",
+        tenant_id="acme",
+        session_id="s-explicit-refund",
+        query="Please review order ORD-1042 and draft a refund for $299 if eligible",
+    )
+
+    assert res_refund.status == "awaiting_approval"
+    assert res_refund.pending_action is not None
+    assert res_refund.pending_action.tool_name == "draft_refund"
+    assert all(path != "/refunds/draft" for _, path in counting_refund.requests)

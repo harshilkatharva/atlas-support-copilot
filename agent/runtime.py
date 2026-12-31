@@ -16,6 +16,7 @@ from agent.models import (
     ExecutionPlan,
     PlanStep,
     ReflectionTrace,
+    has_user_refund_intent,
 )
 from agent.planner import AgentPlanner
 from agent.refiner import ObservationRefiner
@@ -548,13 +549,21 @@ class AgentRuntime:
             else None
         )
         available_tools = await self.mcp_client.list_tools()
-        plan, plan_usage = await self.planner.create_plan(
-            request_id=request_id,
-            tenant_id=tenant_id,
-            query=query,
-            available_tools=available_tools,
-            session_summary=session_state.summary if session_state is not None else "",
-        )
+        planner_params = inspect.signature(self.planner.create_plan).parameters
+        planner_kwargs: dict[str, Any] = {
+            "request_id": request_id,
+            "tenant_id": tenant_id,
+            "query": query,
+            "available_tools": available_tools,
+            "session_summary": session_state.summary if session_state is not None else "",
+        }
+        if "session_messages" in planner_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in planner_params.values()
+        ):
+            planner_kwargs["session_messages"] = (
+                session_state.messages if session_state is not None else []
+            )
+        plan, plan_usage = await self.planner.create_plan(**planner_kwargs)
         state.plan = plan
         planner_resp = getattr(self.planner, "last_llm_response", None)
         if planner_resp is not None:
@@ -617,7 +626,7 @@ class AgentRuntime:
             if early is not None:
                 return early
 
-        if not skip_planned_approvals:
+        if not skip_planned_approvals and has_user_refund_intent(state, session_state):
             early = await self._execute_planned_approvals(
                 state,
                 approval_batches,

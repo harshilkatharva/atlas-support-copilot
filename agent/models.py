@@ -2,12 +2,54 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, Field
 
 from app.schemas import Citation
+from gateway.llm.models import ChatMessage
+from memory.models import MemoryMessage, SessionState
 from retrieval.models import RetrievalResult
+
+_REFUND_INTENT_RE = re.compile(
+    r"\b(?:refund\w*|money[\s-]+back|credit\s+back|reimburs\w*|cancel(?:lation)?|draft_refund)\b",
+    re.IGNORECASE,
+)
+
+
+def has_user_refund_intent(
+    state: AgentState,
+    session_state: SessionState | None = None,
+) -> bool:
+    """Return True only if live user query, prior user turns, or refund_workflow plan requests a refund."""
+    if state.plan is not None and state.plan.intent == "refund_workflow":
+        return True
+    if _REFUND_INTENT_RE.search(state.query):
+        return True
+    if session_state is not None:
+        for turn in session_state.messages:
+            if turn.role == "user" and _REFUND_INTENT_RE.search(turn.content):
+                return True
+    return False
+
+
+def build_chat_messages_with_history(
+    system_prompt: str,
+    user_prompt: str,
+    session_messages: Sequence[MemoryMessage] | None = None,
+) -> list[ChatMessage]:
+    """Assemble `[system, *user_assistant_history, user]` chat messages for agent stages."""
+    messages: list[ChatMessage] = [ChatMessage(role="system", content=system_prompt)]
+    if session_messages:
+        for turn in session_messages:
+            if turn.role in {"user", "assistant"}:
+                messages.append(
+                    ChatMessage(role=turn.role, content=turn.content, pinned=turn.pinned)
+                )
+    messages.append(ChatMessage(role="user", content=user_prompt))
+    return messages
 
 
 def _none_to_empty_dict(value: Any) -> Any:
@@ -225,4 +267,6 @@ __all__ = [
     "PlanStep",
     "ReflectionTrace",
     "ReflectionVerdict",
+    "build_chat_messages_with_history",
+    "has_user_refund_intent",
 ]

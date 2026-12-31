@@ -8,10 +8,16 @@ from pydantic import BaseModel
 
 from agent.executor import StepExecutor
 from agent.guards import ExecutionBudgetGuard
-from agent.models import AgentState, AgentStepTrace, NextStepDecision
+from agent.models import (
+    AgentState,
+    AgentStepTrace,
+    NextStepDecision,
+    build_chat_messages_with_history,
+    has_user_refund_intent,
+)
 from agent.synthesizer import AnswerSynthesizer
-from gateway.llm.models import ChatMessage
 from mcp_server.client import MCPToolSpec
+from mcp_server.schemas import STATE_CHANGING_TOOLS
 from memory.models import SessionState
 from prompts.manager import PromptTemplateManager
 from retrieval.sanitizer import format_untrusted_source_block
@@ -82,10 +88,11 @@ class ObservationRefiner:
                 session_summary=session_summary,
             )
             llm_resp = await self.llm_service.complete(
-                [
-                    ChatMessage(role="system", content=sys_prompt),
-                    ChatMessage(role="user", content=user_prompt),
-                ],
+                build_chat_messages_with_history(
+                    sys_prompt,
+                    user_prompt,
+                    session_state.messages if session_state is not None else None,
+                ),
                 response_schema=NextStepDecision,
             )
             state.record_llm_response(llm_resp)
@@ -142,6 +149,25 @@ class ObservationRefiner:
                 continue
 
             if decision.action in {"call_mcp_tool", "request_approval"}:
+                is_refund_gate = (
+                    decision.action == "request_approval"
+                    or (decision.tool_name or "").strip() in STATE_CHANGING_TOOLS
+                )
+                if is_refund_gate and not has_user_refund_intent(state, session_state):
+                    state.traces.append(
+                        AgentStepTrace(
+                            step_number=state.step_count,
+                            state="REFINE",
+                            action="done",
+                            detail=(
+                                "Skipped unsolicited refund escalation: live request only asked "
+                                "for status/lookup without a customer refund request."
+                            ),
+                            tokens_used=0,
+                            success=True,
+                        )
+                    )
+                    return RefineOutcome(status="continue", skip_remaining_approvals=True)
                 step_cap = self.budget_guard.check_cap(state, run_start, pending_steps=1)
                 if step_cap is not None:
                     return self._cap_outcome(state, step_cap, run_start)

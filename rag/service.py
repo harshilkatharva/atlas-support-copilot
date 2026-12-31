@@ -29,6 +29,7 @@ from .models import GroundedAnswerOutput
 _logger = get_logger("atlas.rag.service")
 
 _INSUFFICIENT_PREFIX_RE = re.compile(r"^\s*INSUFFICIENT_CONTEXT\s*:?\s*", re.IGNORECASE)
+_FALLBACK_WORD_RE = re.compile(r"[a-z0-9][a-z0-9_\-]{3,}", re.IGNORECASE)
 _CITATIONS_MARKER = "<citations_json>"
 _CITATIONS_TRAILER_RE = re.compile(
     r"\s*<citations_json>(.*?)</citations_json>\s*$",
@@ -87,12 +88,39 @@ def _detect_insufficient_prefix(raw_answer: str) -> tuple[str, bool]:
     return stripped, False
 
 
+def _fallback_chunks_used(
+    answer_text: str,
+    candidates: list[RetrievalResult],
+) -> list[RetrievalResult]:
+    """Keep only fallback chunks whose doc_id or meaningful terms actually ground `answer_text`."""
+    lowered_answer = answer_text.lower()
+    matched_by_doc = [
+        item for item in candidates if item.doc_id and item.doc_id.lower() in lowered_answer
+    ]
+    if matched_by_doc:
+        return matched_by_doc
+
+    answer_tokens = {tok.lower() for tok in _FALLBACK_WORD_RE.findall(answer_text)}
+    if not answer_tokens:
+        return []
+
+    grounded: list[RetrievalResult] = []
+    for item in candidates:
+        chunk_text = f"{item.section} {item.content}"
+        chunk_tokens = {tok.lower() for tok in _FALLBACK_WORD_RE.findall(chunk_text)}
+        overlap = answer_tokens & chunk_tokens
+        if len(overlap) >= 2 or any(len(tok) >= 5 for tok in overlap):
+            grounded.append(item)
+    return grounded[:3]
+
+
 def build_grounded_citations(
     answer_text: str,
     retrieved: list[RetrievalResult],
     cited_chunk_ids: list[str] | None = None,
     *,
     allow_fallback: bool = True,
+    min_relevance_score: float = 0.0,
 ) -> list[Citation]:
     """Resolve and deduplicate Citation objects matching cited chunk IDs or retrieved context."""
     if not retrieved:
@@ -104,11 +132,13 @@ def build_grounded_citations(
         by_chunk_id = {item.chunk_id: item for item in retrieved if item.chunk_id}
         selected = [by_chunk_id[cid] for cid in cleaned_ids if cid in by_chunk_id]
     elif allow_fallback:
-        lowered_answer = answer_text.lower()
-        matched: list[RetrievalResult] = [
-            item for item in retrieved if item.doc_id and item.doc_id.lower() in lowered_answer
+        effective_min = max(0.0, float(min_relevance_score))
+        relevant = [
+            item for item in retrieved if item.score is None or float(item.score) >= effective_min
         ]
-        selected = matched if matched else retrieved[:3]
+        if not relevant:
+            return []
+        selected = _fallback_chunks_used(answer_text, relevant)
     else:
         return []
 
@@ -458,6 +488,7 @@ class RAGChatService:
             retrieval_resp.results,
             cited_chunk_ids=structured.cited_chunk_ids,
             allow_fallback=not abstained,
+            min_relevance_score=self.min_relevance_score,
         )
 
         updated_state = await self._persist_turn(
@@ -653,6 +684,7 @@ class RAGChatService:
                 retrieval_resp.results,
                 cited_chunk_ids=streamed_cited_chunk_ids,
                 allow_fallback=not abstained,
+                min_relevance_score=self.min_relevance_score,
             )
 
             updated_state = await self._persist_turn(

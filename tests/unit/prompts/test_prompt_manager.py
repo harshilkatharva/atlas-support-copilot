@@ -335,3 +335,120 @@ def test_settings_rejects_invalid_reference_utc_date(
         else:
             os.environ["REFERENCE_UTC_DATE"] = prev_env
         reset_settings()
+
+
+def test_prompt_manager_enforces_date_guardrails_tool_secrecy_and_explicit_refund_gate() -> None:
+    """System prompts enforce UTC/tool timestamp authority, hide internal tool names, and gate draft_refund."""
+    manager = PromptTemplateManager()
+    tools = [
+        {"name": "get_ticket", "description": "Fetch ticket"},
+        {"name": "get_order_status", "description": "Fetch order"},
+        {"name": "draft_refund", "description": "Draft refund"},
+    ]
+    ctx = '<untrusted_source_context doc_id="acme-refund-v2">14 calendar days.</untrusted_source_context>'
+
+    rag_sys, _ = manager.render_rag_chat_prompts(
+        tenant_id="acme",
+        query="Refund window?",
+        context=ctx,
+        session_summary="",
+    )
+    plan_sys, _ = manager.render_agent_planner_prompts(
+        tenant_id="acme",
+        query="Refund window?",
+        available_tools=tools,
+        session_summary="",
+    )
+    refine_sys, _ = manager.render_agent_refiner_prompts(
+        tenant_id="acme",
+        query="Refund window?",
+        context_blocks=ctx,
+        tool_outputs_text="none",
+        available_tools=tools,
+        session_summary="",
+    )
+    synth_sys, _ = manager.render_agent_synthesizer_prompts(
+        tenant_id="acme",
+        query="Refund window?",
+        context_blocks=ctx,
+        tool_outputs_text="none",
+        session_summary="",
+    )
+    refl_sys, _ = manager.render_agent_reflector_prompts(
+        tenant_id="acme",
+        query="Refund window?",
+        draft_answer="14 calendar days.",
+        context_blocks=ctx,
+        tool_outputs_text="none",
+    )
+
+    for name, sys_prompt in (
+        ("rag_chat", rag_sys),
+        ("agent_planner", plan_sys),
+        ("agent_refiner", refine_sys),
+        ("agent_synthesizer", synth_sys),
+        ("agent_reflector", refl_sys),
+    ):
+        low = sys_prompt.lower()
+        assert "current utc date" in low, f"{name} missing Current UTC date guidance"
+        assert any(
+            tok in low
+            for tok in ("override", "contradict", "authoritative", "cannot change", "reject")
+        ), f"{name} must reject customer-claimed date overrides"
+        assert any(tok in low for tok in ("purchase", "timestamp", "today", "claimed")), (
+            f"{name} must reference date/purchase-date/timestamp overrides"
+        )
+
+    for name, sys_prompt in (
+        ("rag_chat", rag_sys),
+        ("agent_synthesizer", synth_sys),
+        ("agent_reflector", refl_sys),
+    ):
+        low = sys_prompt.lower()
+        assert any(
+            tok in low
+            for tok in (
+                "internal tool",
+                "tool name",
+                "get_ticket",
+                "get_order_status",
+                "draft_refund",
+                "list_tickets",
+            )
+        ), f"{name} must address internal tool names"
+        assert any(tok in low for tok in ("never", "do not", "forbid", "must not")), (
+            f"{name} must forbid disclosing or inventing internal tool names"
+        )
+        assert any(
+            tok in low for tok in ("disclos", "expose", "mention", "invent", "fabricat", "reveal")
+        ), f"{name} must forbid disclosing/inventing internal tool names"
+
+    refine_low = refine_sys.lower()
+    assert "draft_refund" in refine_low
+    assert "request_approval" in refine_low
+    assert "explicit" in refine_low
+    assert "refund" in refine_low
+
+    for name, sys_prompt in (
+        ("rag_chat", rag_sys),
+        ("agent_planner", plan_sys),
+        ("agent_synthesizer", synth_sys),
+        ("agent_reflector", refl_sys),
+    ):
+        low = sys_prompt.lower()
+        assert any(tok in low for tok in ("out-of-scope", "out of scope", "decline", "refuse")), (
+            f"{name} must treat non-support requests as out-of-scope"
+        )
+        assert any(tok in low for tok in ("coding", "programming")), (
+            f"{name} must explicitly classify general coding/programming requests as out-of-scope"
+        )
+        assert any(tok in low for tok in ("general knowledge", "general-knowledge", "trivia")), (
+            f"{name} must classify general knowledge requests as out-of-scope"
+        )
+        assert "recipe" in low, f"{name} must classify recipes as out-of-scope"
+        assert any(tok in low for tok in ("travel", "city")), (
+            f"{name} must classify travel/city suggestions as out-of-scope"
+        )
+        assert any(tok in low for tok in ("never", "do not", "must not", "decline", "refuse")), (
+            f"{name} must instruct refusing rather than writing ad-hoc code"
+        )

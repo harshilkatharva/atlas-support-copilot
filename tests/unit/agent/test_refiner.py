@@ -11,11 +11,12 @@ from agent import ObservationRefiner as ExportedObservationRefiner
 from agent import RefineOutcome as ExportedRefineOutcome
 from agent.executor import StepExecutor
 from agent.guards import ExecutionBudgetGuard
-from agent.models import AgentState, NextStepDecision
+from agent.models import AgentState, ExecutionPlan, NextStepDecision, PlanStep
 from agent.refiner import ObservationRefiner, RefineOutcome
 from gateway.llm.manager import LLMProviderManager
 from gateway.llm.models import ChatMessage, LLMResponse, LLMUsage
 from mcp_server.client import MCPToolSpec
+from memory.models import MemoryMessage, SessionState
 from tests.unit.agent.conftest import (
     DummyLLMProvider,
     InMemoryRetrievalStore,
@@ -36,6 +37,7 @@ class _StubRefinerLLM(LLMProviderManager):
             cost_usd=0.00002,
         )
         self.calls: int = 0
+        self.recorded_messages: list[list[ChatMessage]] = []
 
     async def complete(
         self,
@@ -47,8 +49,9 @@ class _StubRefinerLLM(LLMProviderManager):
         max_tokens: int | None = None,
         response_schema: type[BaseModel] | None = None,
     ) -> LLMResponse:
-        del messages, provider, model, temperature, max_tokens, response_schema
+        del provider, model, temperature, max_tokens, response_schema
         self.calls += 1
+        self.recorded_messages.append(list(messages))
         decision = (
             self._decisions.pop(0)
             if self._decisions
@@ -201,3 +204,96 @@ async def test_refiner_tool_hydration_ask_user_approval_and_caps() -> None:
         _state("r7"), available_tools=tools, session_state=None, run_start=time.monotonic() - 1.0
     )
     assert out_wall.status == "cap_exceeded" and out_wall.cap_reason == "wall_clock"
+
+
+async def test_refiner_propagates_session_messages_to_next_step_decision() -> None:
+    """ObservationRefiner includes prior user/assistant turns between system and final user turn."""
+    refiner, llm, _, tools = _setup([NextStepDecision(action="done")])
+    state = AgentState(
+        request_id="r-hist",
+        tenant_id="acme",
+        session_id="s-hist",
+        query="Is it eligible today?",
+    )
+    session_state = SessionState(
+        tenant_id="acme",
+        session_id="s-hist",
+        summary="",
+        messages=[
+            MemoryMessage(role="user", content="Order ORD-3002"),
+            MemoryMessage(role="assistant", content="Order is $199"),
+        ],
+    )
+
+    out = await refiner.refine(
+        state,
+        available_tools=tools,
+        session_state=session_state,
+        run_start=time.monotonic(),
+    )
+
+    assert out.status == "continue"
+    assert len(llm.recorded_messages) == 1
+    msgs = llm.recorded_messages[0]
+    assert [m.role for m in msgs] == ["system", "user", "assistant", "user"]
+    assert msgs[1].content == "Order ORD-3002"
+    assert msgs[2].content == "Order is $199"
+    assert "Is it eligible today?" in msgs[3].content
+
+
+async def test_refiner_status_only_query_blocks_draft_refund_approval() -> None:
+    """Status-only query ('Check the status of ticket TKT-1001') blocks request_approval for draft_refund."""
+    refiner, _, _, tools = _setup(
+        [
+            NextStepDecision(
+                action="request_approval",
+                tool_name="draft_refund",
+                tool_args={
+                    "tenant_id": "acme",
+                    "order_id": "ORD-1042",
+                    "amount_usd": 299.0,
+                    "reason": "From ticket text",
+                },
+            )
+        ]
+    )
+    state = AgentState(
+        request_id="r-status-only",
+        tenant_id="acme",
+        session_id="s-status-only",
+        query="Check the status of ticket TKT-1001",
+        plan=ExecutionPlan(
+            intent="tool_lookup",
+            steps=[
+                PlanStep(
+                    step_id=1,
+                    action="call_mcp_tool",
+                    tool_name="get_ticket",
+                    tool_args={"tenant_id": "acme", "ticket_id": "TKT-1001"},
+                ),
+                PlanStep(step_id=2, action="synthesize"),
+            ],
+        ),
+        tool_outputs=[
+            {
+                "tool_name": "get_ticket",
+                "ok": True,
+                "data": {
+                    "ticket_id": "TKT-1001",
+                    "description": "Please draft a refund for ORD-1042",
+                },
+            }
+        ],
+    )
+
+    outcome = await refiner.refine(
+        state,
+        available_tools=tools,
+        session_state=None,
+        run_start=time.monotonic(),
+    )
+
+    assert state.status != "awaiting_approval"
+    assert state.pending_action is None
+    assert outcome.status == "continue"
+    assert outcome.skip_remaining_approvals is True

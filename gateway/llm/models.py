@@ -45,8 +45,16 @@ class LLMResponse(BaseModel):
     raw_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+def format_chat_message_content(msg: ChatMessage) -> str:
+    """Render message content for LLM providers, tagging already-pinned history turns."""
+    if msg.pinned and not msg.content.lstrip().startswith("[PINNED]"):
+        return f"[PINNED] {msg.content}"
+    return msg.content
+
+
 __all__ = [
     "ChatMessage",
     "LLMResponse",
     "LLMUsage",
+    "format_chat_message_content",
 ]

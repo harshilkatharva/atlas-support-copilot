@@ -7,9 +7,12 @@ import re
 import time
 from typing import Any
 
-from agent.models import AgentState, AgentStepTrace
+from agent.models import (
+    AgentState,
+    AgentStepTrace,
+    build_chat_messages_with_history,
+)
 from app.schemas import Citation
-from gateway.llm.models import ChatMessage
 from memory.models import SessionState
 from prompts.manager import PromptTemplateManager
 from rag.models import GroundedAnswerOutput
@@ -106,14 +109,11 @@ class AnswerSynthesizer:
             cap_reached_note=cap_reached_note,
             approval_pending_note=self.build_approval_pending_note(state),
         )
-        messages: list[ChatMessage] = [ChatMessage(role="system", content=sys_prompt)]
-        if session_state is not None:
-            for turn in session_state.messages:
-                if turn.role in {"user", "assistant"}:
-                    messages.append(
-                        ChatMessage(role=turn.role, content=turn.content, pinned=turn.pinned)
-                    )
-        messages.append(ChatMessage(role="user", content=user_prompt))
+        messages = build_chat_messages_with_history(
+            sys_prompt,
+            user_prompt,
+            session_state.messages if session_state is not None else None,
+        )
 
         llm_resp = await self.llm_service.complete(
             messages,

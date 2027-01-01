@@ -319,6 +319,37 @@ class RateLimitExceededError(AtlasError):
         self.retry_after_seconds = max(0.1, float(retry_after_seconds))
 
 
+def sanitize_public_error_message(exc: Exception) -> str:
+    """Return a client-safe error message without internal DB, host, or stack details."""
+    safe_types = (
+        TenantIsolationError,
+        MemoryValidationError,
+        ToolValidationError,
+        ApprovalNotFoundError,
+        ApprovalConflictError,
+        AgentCapExceededError,
+        GuardrailViolationError,
+        BudgetExceededError,
+        RateLimitExceededError,
+        LLMValidationError,
+    )
+    if isinstance(exc, safe_types):
+        return str(exc) or exc.__class__.__name__
+
+    timeout_types = (
+        TimeoutError,
+        EmbeddingTimeoutError,
+        RetrievalTimeoutError,
+        LLMTimeoutError,
+        ToolTimeoutError,
+    )
+    return (
+        "Request timed out while processing your request. Please try again."
+        if isinstance(exc, timeout_types)
+        else "Service temporarily unavailable. Please try again later."
+    )
+
+
 __all__ = [
     "AgentCapExceededError",
     "AgentError",
@@ -349,4 +380,5 @@ __all__ = [
     "ToolTimeoutError",
     "ToolValidationError",
     "VectorStoreError",
+    "sanitize_public_error_message",
 ]

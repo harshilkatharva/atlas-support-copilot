@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import hmac
 import time
 from pathlib import Path
 from typing import Annotated
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
@@ -16,62 +14,12 @@ from gateway.exceptions import BudgetExceededError
 from gateway.traces import RequestTraceRecord, TraceStoreProtocol
 from ingest.pipeline import IngestionPipeline
 
-from ..auth import resolve_tenant_context, verify_body_tenant
+from ..auth import TenantContext, resolve_ingest_context, verify_body_tenant
 from ..dependencies import ensure_initialized
 from ..rate_limit import TenantRateLimiter
 from ..schemas import IngestRequest, IngestResponse
 
 router = APIRouter()
-
-
-def _resolve_ingest_tenant(body: IngestRequest, request: Request) -> tuple[str, str]:
-    """Authenticate caller headers for single-tenant or admin `all`-tenant ingestion."""
-    settings = get_settings()
-    request_id = getattr(request.state, "request_id", None) or uuid4().hex
-    header_tenant = request.headers.get("X-Tenant-ID")
-    if header_tenant is None or not header_tenant.strip():
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing or empty X-Tenant-ID header.",
-        )
-
-    normalized_header = header_tenant.strip().lower()
-    if normalized_header == "all":
-        expected_admin = (settings.ingest_admin_api_key or "").strip()
-        if not expected_admin:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cross-tenant 'all' ingestion is disabled without INGEST_ADMIN_API_KEY.",
-            )
-        provided_key = request.headers.get("X-API-Key")
-        if not provided_key:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Missing X-API-Key header for admin ingestion.",
-            )
-        if not hmac.compare_digest(provided_key, expected_admin):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Invalid admin API key for cross-tenant ingestion.",
-            )
-        if "tenant_id" in body.model_fields_set and body.tenant_id.strip().lower() != "all":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=(
-                    f"Body tenant_id '{body.tenant_id.strip().lower()}' does not match "
-                    "authenticated X-Tenant-ID 'all'."
-                ),
-            )
-        return "all", request_id
-
-    ctx = resolve_tenant_context(
-        request,
-        x_tenant_id=header_tenant,
-        x_api_key=request.headers.get("X-API-Key"),
-    )
-    if "tenant_id" in body.model_fields_set:
-        return verify_body_tenant(ctx, body.tenant_id), ctx.request_id
-    return ctx.tenant_id, ctx.request_id
 
 
 def _resolve_safe_ingest_dir(raw_path: str, target_tenant: str) -> Path:
@@ -104,11 +52,13 @@ def _resolve_safe_ingest_dir(raw_path: str, target_tenant: str) -> Path:
 async def ingest_documents(
     body: IngestRequest,
     request: Request,
+    ctx: Annotated[TenantContext, Depends(resolve_ingest_context)],
     _: Annotated[None, Depends(ensure_initialized)],
 ) -> IngestResponse:
     """Ingest tenant-scoped KB documents from the allowed KB root into pgvector."""
     start = time.perf_counter()
-    target_tenant, request_id = _resolve_ingest_tenant(body, request)
+    body_tenant = body.tenant_id if "tenant_id" in body.model_fields_set else None
+    target_tenant = verify_body_tenant(ctx, body_tenant)
     safe_kb_dir = _resolve_safe_ingest_dir(body.path, target_tenant)
 
     limiter: TenantRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
@@ -156,7 +106,7 @@ async def ingest_documents(
         )
         await trace_store.record(
             RequestTraceRecord(
-                request_id=request_id,
+                request_id=ctx.request_id,
                 tenant_id=target_tenant,
                 session_id="ingest",
                 mode="ingest",

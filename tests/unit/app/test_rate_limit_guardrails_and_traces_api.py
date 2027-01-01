@@ -32,6 +32,7 @@ from guardrails import GuardrailService
 from ingest.models import IngestResult
 from memory.in_memory_store import InMemorySessionStore
 from memory.manager import SessionMemoryManager
+from memory.postgres_store import PostgresSessionStore
 from rag.models import GroundedAnswerOutput
 from retrieval.models import RetrievalQuery, RetrievalResponse
 from retrieval.pgvector_store import PGVectorStoreAdapter
@@ -1399,3 +1400,139 @@ async def test_budgets_endpoint_returns_tenant_daily_projection_only_and_allows_
             expected_daily_usd=0.0,
             expected_daily_limit_usd=2.0,
         )
+
+
+async def test_chat_sse_error_sanitizes_internal_failures_and_preserves_budget_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SSE error events sanitize internal backend details while preserving budget/policy messages."""
+
+    async def _failing_connect(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise ConnectionRefusedError(
+            "connection to server at 127.0.0.1, port 5432 failed: Connection refused"
+        )
+
+    monkeypatch.setattr("psycopg.AsyncConnection.connect", _failing_connect)
+
+    failing_memory = SessionMemoryManager(store=PostgresSessionStore(enforce_tenant_filter=True))
+    retrieval, _ = make_retrieval_service([make_sample_chunk(tenant_id="acme", chunk_id="acme-c1")])
+    mcp_client, _ = make_mcp_client()
+    llm = _ScriptedChatLLM(answer_text="Acme refund window is 14 calendar days.", cost_usd=0.001)
+    budgets = BudgetTracker(
+        max_request_budget_usd=0.50,
+        tenant_daily_budget_usd=2.0,
+        daily_spend_cap_usd=10.0,
+        project_spend_hard_cap_usd=20.0,
+    )
+    failing_runtime = AgentRuntime(
+        retrieval_service=retrieval,
+        mcp_client=mcp_client,
+        llm_service=llm,
+        memory_manager=failing_memory,
+    )
+    failing_app = create_app(
+        overrides=RuntimeOverrides(
+            memory_manager=failing_memory,
+            retrieval_service=retrieval,
+            llm_service=llm,
+            mcp_client=mcp_client,
+            agent_runtime=failing_runtime,
+            guardrail_service=GuardrailService(),
+            budget_tracker=budgets,
+            trace_store=InMemoryTraceStore(),
+        )
+    )
+
+    leaked_markers = ("127.0.0.1", "5432", "PostgreSQL", "get_session_state", "Connection refused")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=failing_app),
+        base_url="http://testserver",
+    ) as client:
+        for mode in ("rag", "agent"):
+            async with client.stream(
+                "POST",
+                "/chat",
+                headers={"X-Tenant-ID": "acme"},
+                json={
+                    "query": "What is Acme's refund window?",
+                    "session_id": f"s-sse-err-{mode}",
+                    "mode": mode,
+                    "stream": True,
+                },
+            ) as sse_resp:
+                assert sse_resp.status_code == 200
+                lines = [line async for line in sse_resp.aiter_lines()]
+
+            events = _extract_sse_events(lines)
+            err_payload = next(
+                (data for name, data in events if name == "error"),
+                None,
+            )
+            assert isinstance(err_payload, dict)
+            assert err_payload.get("request_id")
+            user_msg = str(
+                err_payload.get("message")
+                or err_payload.get("detail")
+                or err_payload.get("error")
+                or ""
+            ).strip()
+            assert user_msg
+            assert str(err_payload["request_id"]) not in user_msg
+            assert "request id" not in user_msg.lower()
+            serialized = json.dumps(err_payload)
+            for marker in leaked_markers:
+                assert marker not in serialized
+
+    monkeypatch.undo()
+
+    healthy_memory = SessionMemoryManager(store=InMemorySessionStore())
+    tight_budgets = BudgetTracker(
+        max_request_budget_usd=0.0005,
+        tenant_daily_budget_usd=2.0,
+        daily_spend_cap_usd=10.0,
+        project_spend_hard_cap_usd=20.0,
+    )
+    budget_runtime = AgentRuntime(
+        retrieval_service=retrieval,
+        mcp_client=mcp_client,
+        llm_service=llm,
+        memory_manager=healthy_memory,
+    )
+    budget_app = create_app(
+        overrides=RuntimeOverrides(
+            memory_manager=healthy_memory,
+            retrieval_service=retrieval,
+            llm_service=llm,
+            mcp_client=mcp_client,
+            agent_runtime=budget_runtime,
+            guardrail_service=GuardrailService(),
+            budget_tracker=tight_budgets,
+            trace_store=InMemoryTraceStore(),
+        )
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=budget_app),
+        base_url="http://testserver",
+    ) as client:
+        async with client.stream(
+            "POST",
+            "/chat",
+            headers={"X-Tenant-ID": "acme"},
+            json={
+                "query": "What is Acme's refund window?",
+                "session_id": "s-sse-err-budget",
+                "mode": "agent",
+                "stream": True,
+            },
+        ) as sse_resp:
+            assert sse_resp.status_code == 200
+            lines = [line async for line in sse_resp.aiter_lines()]
+
+        events = _extract_sse_events(lines)
+        err_payload = next((data for name, data in events if name == "error"), None)
+        assert isinstance(err_payload, dict)
+        assert err_payload.get("request_id")
+        serialized_budget_err = json.dumps(err_payload).lower()
+        assert "spend cap exceeded" in serialized_budget_err or "budget" in serialized_budget_err

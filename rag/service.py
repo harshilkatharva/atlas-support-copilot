@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from app.schemas import ChatResponse, Citation
 from core.config import get_settings
+from gateway.exceptions import sanitize_public_error_message
 from gateway.llm import ChatMessage, LLMProviderManager
 from gateway.observability import ObservabilityEvent, get_logger, safe_log
 from guardrails import GuardrailService
@@ -769,7 +770,10 @@ class RAGChatService:
             )
             yield {
                 "event": "error",
-                "data": {"message": str(err), "request_id": request_id},
+                "data": {
+                    "message": sanitize_public_error_message(err),
+                    "request_id": request_id,
+                },
             }
 
 

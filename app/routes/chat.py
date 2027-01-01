@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 
@@ -12,7 +13,8 @@ from fastapi.responses import StreamingResponse
 from agent import AgentRunResult, AgentRuntime
 from agent.approvals import ApprovalService
 from gateway.budgets import BudgetTracker
-from gateway.exceptions import BudgetExceededError
+from gateway.exceptions import BudgetExceededError, sanitize_public_error_message
+from gateway.observability import ObservabilityEvent, get_logger, safe_log
 from gateway.traces import RequestTraceRecord, TraceStoreProtocol
 from guardrails import GuardrailService
 from rag.service import RAGChatService
@@ -23,6 +25,7 @@ from ..rate_limit import enforce_tenant_rate_limit
 from ..schemas import ChatRequest, ChatResponse
 
 router = APIRouter()
+_logger = get_logger("atlas.app.routes.chat")
 _TOOL_TRACE_ACTIONS = frozenset({"retrieve_kb", "call_mcp_tool", "request_approval"})
 _STREAM_REDACTION_HOLDBACK = 160
 
@@ -237,7 +240,22 @@ async def _stream_agent_events(
         response = _apply_output_guardrail(request, raw_response)
         await _record_budget_and_trace(request, response, mode="agent", check_budget=False)
     except Exception as exc:
-        yield format_sse_event("error", {"detail": str(exc)})
+        safe_log(
+            _logger,
+            logging.ERROR,
+            f"Streaming agent chat failed: {exc}",
+            event=ObservabilityEvent.CHAT_REQUEST_FAILED,
+            request_id=request_id,
+            tenant_id=target_tenant,
+            session_id=body.session_id,
+        )
+        yield format_sse_event(
+            "error",
+            {
+                "detail": sanitize_public_error_message(exc),
+                "request_id": request_id,
+            },
+        )
         return
 
     if response.plan is not None:
@@ -326,7 +344,13 @@ async def _stream_rag_events(
             try:
                 await _record_budget_and_trace(request, done_resp, mode="rag")
             except BudgetExceededError as err:
-                yield format_sse_event("error", {"detail": str(err)})
+                yield format_sse_event(
+                    "error",
+                    {
+                        "detail": sanitize_public_error_message(err),
+                        "request_id": request_id,
+                    },
+                )
                 return
             ev_data = done_resp.model_dump(mode="json")
 

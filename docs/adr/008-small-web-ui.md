@@ -1,7 +1,8 @@
 # ADR-008: Small Web UI (Tier 1 Bonus Feature)
 
-- **Status:** Accepted
+- **Status:** Accepted (Amended — Agent Mode & Approval Restore)
 - **Date:** 2026-12-09
+- **Last Updated:** 2027-01-01
 - **Requirements Covered:** Tier 1 Selected Bonus (Small Web UI), `C1`, `C7`, `A4`
 
 ## Context
@@ -20,3 +21,7 @@ Serve a **lightweight, zero-build Web UI** directly from the FastAPI service (`G
 ## Consequences
 - **Positive:** Zero extra container or Node toolchain, clean `docker compose up` startup, direct access to FastAPI SSE and approval endpoints, and easy live inspection.
 - **Negative:** UI styling and state remain intentionally minimal (vanilla HTML/CSS/JS), appropriate for a compact support console.
+
+## Update / Amendment (Runtime Agent Wiring & Approval Restore)
+- **Amendment Date:** 2027-01-01
+- **`app/static/app.js` Alignment:** The Web UI sends `mode: "agent"` on streaming `/chat` requests, includes a **Reviewer ID** field (`approval-reviewer`) alongside the decision comment field in the HITL panel, calls `GET /approvals?session_id=...` during history reload to restore pending approvals across page refreshes, and renders saved `metadata.citations` returned by `GET /sessions/{session_id}`.

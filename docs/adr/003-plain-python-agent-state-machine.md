@@ -1,7 +1,8 @@
 # ADR-003: Plain Python Async Agent State Machine
 
-- **Status:** Accepted
+- **Status:** Accepted (Amended — Modular Runtime & Refinement Loop)
 - **Date:** 2026-12-09
+- **Last Updated:** 2027-01-01
 - **Requirements Covered:** `A1`, `A2`, `A3`, `A4`, `A5`, `A6`, `A7`
 
 ## Context
@@ -28,3 +29,12 @@ The explicit state transitions are:
 
 - **Positive:** Every line of orchestration, cap enforcement, error handling, and checkpoint serialization is explicit, unit-testable with `pytest`, and straightforward to inspect and modify.
 - **Negative:** Requires ~250–350 lines of handwritten state-machine and JSONB checkpoint serialization code instead of framework boilerplate.
+
+## Update / Amendment (`agent/` SOLID Decomposition & Runtime States)
+- **Amendment Date:** 2027-01-01
+- **Modular `agent/` Collaborators:** `AgentRuntime` (`agent/runtime.py`) delegates across `AgentPlanner` (`agent/planner.py`), `StepExecutor` (`agent/executor.py`), `ExecutionBudgetGuard` (`agent/guards.py`), `ObservationRefiner` (`agent/refiner.py`), `AnswerSynthesizer` (`agent/synthesizer.py`), and `EvidenceReflector` (`agent/reflector.py`).
+- **Expanded Runtime Transitions (`PLAN -> ASK_USER | ACT -> REFINE -> APPROVAL_GATE -> SYNTHESIZE & REFLECT`):**
+  - `ASK_USER` (`status="awaiting_user_input"`): Short-circuits before tool/KB execution when `plan.intent == "needs_clarification"` with empty steps.
+  - Parallel Read Batching & Auto-Hydration (`StepExecutor`): Groups consecutive read steps sharing a non-`None` `parallel_group` via `asyncio.gather()`, and auto-hydrates linked `order_id` records after `get_ticket` succeeds (`auto_hydrate_order`).
+  - Bounded `REFINE` Phase (`ObservationRefiner`): Runs iterative `NextStepDecision` checks for `tool_lookup` and `refund_workflow` intents, able to short-circuit `skip_planned_approvals=True` on confirmed policy ineligibility before `APPROVAL_GATE` (which is also gated by `has_user_refund_intent()`).
+  - Step-Cap Partial Synthesis & Redaction: When `MAX_AGENT_STEPS` triggers (`can_partial_synthesize()`), `AgentRuntime` still synthesizes a grounded partial response (`status="cap_exceeded"`), whereas `tokens` and `wall_clock` caps terminate immediately. Both user queries and synthesized answers pass `OutputGuardrail` redaction before `SessionMemoryManager` persistence.

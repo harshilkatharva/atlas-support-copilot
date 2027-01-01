@@ -8,7 +8,8 @@ This document defines the domain rules and non-negotiable system invariants for 
 1. **Registered Tenants (Starter Bundle):** `acme`, `globex`, `initech`, `soylent` (canonical lowercase tenant slugs; production design supports ~40 business tenants).
 2. **Mandatory Tenant Context:** Every `/chat`, `/ingest`, `/approvals`, `/approvals/{id}/decision`, `/sessions/{id}`, `/traces`, `/budgets`, retrieval query, session read/write, and MCP tool call MUST carry a validated `tenant_id`.
 3. **Zero Cross-Tenant Data Access:**
-   - Vector + FTS queries MUST filter by `tenant_id` inside SQL before ranking (`WHERE tenant_id = :tenant_id`), reinforced by optional Postgres Row-Level Security (`RLS`).
+   - Vector + FTS queries MUST filter by `tenant_id` inside SQL before ranking (`WHERE tenant_id = %s` / `:tenant_id`), reinforced by Postgres `FORCE ROW LEVEL SECURITY` under non-superuser runtime role `atlas_app` (`NOSUPERUSER NOBYPASSRLS`).
+   - `POST /ingest` MUST canonicalize target paths within `INGEST_KB_ROOT` and restrict `tenant_id="all"` ingestion to callers authenticated via `INGEST_ADMIN_API_KEY`.
    - Session memory, approval checkpoints, and `mock_api` lookups (`/tickets/{id}`, `/orders/{id}`, `/refunds/draft`) MUST reject cross-tenant resource IDs with `404 Not Found` or `403 Forbidden` (never returning another tenant's payload).
    - No runtime repository method may expose an unfiltered cross-tenant search path.
 
@@ -46,7 +47,7 @@ This document defines the domain rules and non-negotiable system invariants for 
      - A clear user-facing `answer` summarizing verified order/ticket details and policy eligibility findings with citations, **AND**
      - Explicit human-review status (`status: "awaiting_approval"`, `pending_action.approval_id`, `review_status: "pending_human_review"`) informing the user that the refund request is paused under human review prior to submission.
 3. **Single-Execution Idempotency & Decision Feedback to Session:**
-   - Resuming via `POST /approvals/{approval_id}/decision` MUST atomically transition `pending -> approved | rejected` (`WHERE status = 'pending'`) so duplicate approvals cannot draft duplicate refunds.
+   - Resuming via `POST /approvals/{approval_id}/decision` MUST atomically claim checkpoints (`WHERE status IN ('pending', 'execution_failed')`, transitioning `pending -> executing -> approved` or `execution_failed` on approve, or `pending -> rejected` on reject) so duplicate approvals cannot draft duplicate refunds.
    - `draft_refund` MUST send an `idempotency_key` tied to `approval_id` to `mock_api`.
    - On **both `approve` and `reject`**, the human decision (`approved` | `rejected`), `reviewer_id`, and reviewer `description` (`comment`) MUST be returned back to the originating `session_id` (persisted as a `pinned=True` assistant message in Postgres `chat_messages` via `memory/postgres_store.py`, surviving subsequent compaction, and returned in `ApprovalDecisionResponse` with `approval_id`, `tenant_id`, `session_id`, `status`, `decision`, `reviewer_id`, `description`, `draft_id`, `tool_output`, and `decided_at`).
 4. **Validated Arguments (`A7`):**

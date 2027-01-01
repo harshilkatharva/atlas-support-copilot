@@ -1,7 +1,8 @@
 # ADR-005: Human Approval Pause/Resume & Idempotency
 
-- **Status:** Accepted
+- **Status:** Accepted (Amended — Schema, Two-Phase Claim & Response Contract)
 - **Date:** 2026-12-09
+- **Last Updated:** 2027-01-01
 - **Requirements Covered:** `A4`, `A7`, Business Rule Sec. 4
 
 ## Context
@@ -30,3 +31,9 @@ Implement a **Postgres-backed Approval Checkpoint & Idempotent Resume** mechanis
 ## Consequences
 - **Positive:** Survives restarts, prevents double-refund race conditions, enforces strict tenant scoping on approvals, and gives end users an immediate, transparent response while awaiting review.
 - **Negative:** Requires persisting serialized `AgentState` in Postgres JSONB and exposing `/approvals/{approval_id}/decision`.
+
+## Update / Amendment (Actual `approval_requests` Schema, Two-Phase Claim & `ApprovalDecisionResponse`)
+- **Amendment Date:** 2027-01-01
+- **Schema & Listing (`agent/approvals/postgres_store.py`, `app/routes/approvals.py`):** `approval_requests` stores `(approval_id, tenant_id, session_id, request_id, tool_name, tool_args, idempotency_key, status, reviewer_id, decision_comment, draft_id, agent_state, created_at, decided_at)` without `expires_at`. `GET /approvals` lists pending checkpoints for the authenticated tenant (optionally filtered by `session_id`).
+- **Two-Phase Atomic Claim & Tool Retry Safety (`claim_pending_decision`, `record_execution_result`):** `claim_pending_decision()` atomically runs `UPDATE approval_requests SET status = %s ('executing' | 'rejected'), reviewer_id = %s, decision_comment = %s, decided_at = %s WHERE tenant_id = %s AND approval_id = %s AND status IN ('pending', 'execution_failed') RETURNING *`. Missing or cross-tenant IDs raise `404 ApprovalNotFoundError`; already-claimed (`executing`, `approved`, `rejected`) checkpoints raise `409 ApprovalConflictError`. On approval, `ApprovalService.decide()` calls `MCPToolClient.call_tool("draft_refund", idempotency_key=approval_id)` and records `draft_id` with `status='approved'` (or marks `status='execution_failed'` on error so transient failures can be retried idempotently).
+- **Direct Execution & Session Pinning Contract:** `POST /approvals/{approval_id}/decision` does not re-run LLM synthesis/reflection (`A5`); instead, it persists the decision, `reviewer_id`, `draft_id`, and `description` as a `pinned=True` assistant message in **`chat_messages`** (`memory/postgres_store.py`) and returns `ApprovalDecisionResponse` (`approval_id`, `tenant_id`, `session_id`, `status: 'completed' | 'rejected'`, `decision: 'approved' | 'rejected'`, `reviewer_id`, `description`, `draft_id`, `tool_output`, `decided_at`).

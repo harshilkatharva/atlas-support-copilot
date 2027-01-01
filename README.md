@@ -69,6 +69,18 @@ INTEGRATION_TEST=1 DATABASE_URL=postgresql+psycopg://atlas:atlas@127.0.0.1:5432/
 
 ---
 
+## Demo Video
+
+- **Watch Demo Recording (Google Drive):** [Atlas Support Copilot — 5-Minute Walkthrough](https://drive.google.com/drive/folders/1TlxVOKOteaLCU6X3DfM4V7B11MxY0kpQ?usp=sharing)
+- **What the Video Covers:**
+  - **System Startup & 3-Layer Architecture:** Docker Compose stack (`postgres` + `pgvector`, `mock_api`, `app`), KB ingestion across all 4 tenants, and module boundaries across `app/`, `guardrails/`, `agent/`, `mcp_server/`, `retrieval/`, and `gateway/`.
+  - **Grounded Policy RAG & SSE Citations:** Streaming responses over Server-Sent Events in the Web UI (`GET /`), active `v2.0` vs. superseded `v1.0` policy precedence, expandable source citations, and persistent session history.
+  - **Tool Execution & Human-in-the-Loop Approval Flow:** Multi-step MCP tool calls (`get_ticket`, `get_order_status`) pausing prior to `draft_refund`, demonstrating both human rejection (`Reject` skipping refund execution) and approval (`Approve` creating a verified `draft_id` with `idempotency_key=approval_id`).
+  - **Security, Guardrails & Tenant Isolation:** Direct jailbreak/prompt-extraction blocking (`InputGuardrail`), indirect prompt-injection resilience on retrieved KB fixtures, and strict cross-tenant isolation across SQL/RLS and MCP tools.
+  - **Fault Handling & Tenant-Scoped Observability:** Graceful `mock_api` fault-injection (`503`) retries and fallback handling, correlated `GET /traces` request telemetry, and tenant-scoped `GET /budgets` daily spend status.
+
+---
+
 ## Known Limits & Scope Notes
 - **Document Parsing Scope & Enterprise Format Roadmap:** `ingest/parser.py` integrates **`Docling`** (`DocumentConverter`) for layout-aware `.pdf` table, column, and OCR parsing alongside `.md` frontmatter parsing and heading-aware `tiktoken` chunking (`ingest/chunker.py`). Currently, `discover_kb_files()` scopes ingestion to `.md` and `.pdf` (`SUPPORTED_EXTENSIONS = {".md", ".pdf"}`); future production expansion will broaden `ingest/` to arbitrary enterprise upload formats (`.docx`, `.pptx`, `.html`, images) alongside pre-ingest malware scanning ([ADR-001](docs/adr/001-parsing-chunking-and-kb-versioning.md), [SECURITY.md](SECURITY.md)).
 - Embeddings rely exclusively on the configured Gemini embedding model (no local embedding fallback, avoiding mixed vector spaces; retrieval degrades to FTS keyword search if embedding calls fail).

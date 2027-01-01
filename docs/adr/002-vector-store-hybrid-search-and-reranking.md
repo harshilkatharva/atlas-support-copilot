@@ -1,7 +1,8 @@
 # ADR-002: Vector Store, Hybrid Search & Reranking
 
-- **Status:** Accepted
+- **Status:** Accepted (Amended — Implementation Sync)
 - **Date:** 2026-12-09
+- **Last Updated:** 2027-01-01
 - **Requirements Covered:** `C3`, `C4`, Ground Rules (Postgres + pgvector default)
 
 ## Context
@@ -28,3 +29,9 @@ Atlas needs fast, high-recall retrieval combining semantic similarity (paraphras
 ## Consequences
 - **Positive:** Single stateful database container, atomic SQL tenant isolation, strong exact + semantic recall, zero reranker token cost in default mode, and clean future extensibility to `gateway/` reranking.
 - **Negative:** Requires loading the lightweight cross-encoder model into memory (~200–350 MB RAM) on API startup (mitigated by lazy/cached singleton loading and health-check readiness gating).
+
+## Update / Amendment (Schema, Keyword Fallback, Version Filtering & Reranker Sync)
+- **Amendment Date:** 2027-01-01
+- **PostgreSQL Table Inventory (`memory/`, `agent/approvals/`, `gateway/`):** Session tables are named `chat_sessions` and `chat_messages` (`memory/postgres_store.py`), alongside `kb_documents`, `kb_chunks`, `approval_requests`, `request_traces`, `budget_daily_spend`, and `budget_project_spend`.
+- **Keyword OR Fallback & Superseded Filtering (`retrieval/pgvector_store.py`, `retrieval/fusion.py`):** `search_keyword()` executes `websearch_to_tsquery('english', %s)` and automatically falls back to an OR-token rewrite (`replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery`) when strict matching returns 0 rows. Both `search_vector()` and `search_keyword()` default to `include_superseded=False` (`WHERE status = 'active'`), and `reciprocal_rank_fusion()` applies `active_version_boost=1.25` vs. `superseded_penalty=0.75` plus tiebreak sorting on `(score, status == "active", effective_date)`.
+- **Reranker Scope (`retrieval/reranker.py`, `retrieval/service.py`):** Only `CrossEncoderReranker` (`asyncio.to_thread`) is currently implemented behind `RerankerProtocol`; `RetrievalService.search()` gracefully falls back to the pre-rerank `top_k` slice on reranker exceptions, while `GatewayLLMReranker` remains an unimplemented future adapter option.

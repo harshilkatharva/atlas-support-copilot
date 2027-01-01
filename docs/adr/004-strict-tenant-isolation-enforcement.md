@@ -1,7 +1,8 @@
 # ADR-004: Strict Tenant Isolation Enforcement
 
-- **Status:** Accepted
+- **Status:** Accepted (Amended — `FORCE RLS` & Least-Privilege Hardening)
 - **Date:** 2026-12-09
+- **Last Updated:** 2027-01-01
 - **Requirements Covered:** `C4`, `P3`, Business Rule Sec. 1
 
 ## Context
@@ -27,3 +28,9 @@ Enforce tenant isolation using **defense-in-depth across three layers**:
 ## Consequences
 - **Positive:** Strong isolation across KB, sessions, approvals, and external mock API calls; satisfies `C4` and `P3` auditability.
 - **Negative:** Requires plumbing `TenantContext` explicitly through every service and MCP call (worthwhile discipline).
+
+## Update / Amendment (`FORCE RLS`, Least-Privilege Role & Edge Isolation Sync)
+- **Amendment Date:** 2027-01-01
+- **Actual Repository Signatures & Test Toggle:** Concrete repository methods across PostgreSQL adapters are `search_keyword`, `get_document_hash`, `upsert_document_and_chunks` (`PGVectorStoreAdapter`), `get_context` / `append_messages` (`PostgresSessionStore`), `create_checkpoint` / `claim_pending_decision` (`PostgresApprovalStore`), and `list_traces` (`PostgresTraceStore`). The `C4` isolation-failure proof toggle is `enforce_tenant_filter=False`.
+- **`FORCE ROW LEVEL SECURITY` + `atlas_app` Runtime Role (`core/db.py`, `postgres/init/`):** Tenant-scoped tables (`kb_documents`, `kb_chunks`, `chat_sessions`, `chat_messages`, `approval_requests`, `request_traces`) enable `FORCE ROW LEVEL SECURITY` keyed on `current_setting('app.current_tenant', true)`. Runtime workloads connect as non-superuser `atlas_app` (`NOSUPERUSER NOBYPASSRLS`) via `DATABASE_URL`, while schema DDL and role grants run separately via `DATABASE_ADMIN_URL`.
+- **In-Process MCP & Edge Boundary Hardening (`app/routes/`):** `MCPServer` runs in-process over `MockAPIClient` -> `mock_api`, validating `expected_tenant_id` inside `validate_tool_arguments()`. `POST /ingest` canonicalizes target paths within `INGEST_KB_ROOT` and restricts `tenant_id="all"` to callers matching `INGEST_ADMIN_API_KEY`; `GET /budgets` projects strictly through `TenantBudgetResponse` without exposing platform totals.
